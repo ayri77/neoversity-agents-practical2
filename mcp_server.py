@@ -66,8 +66,31 @@ def _data_range(conn: sqlite3.Connection) -> tuple[str, str]:
         raise ValueError(f"Не вдалося визначити період даних: {e}") from e
 
 
+def _parse_region(conn: sqlite3.Connection, region: str) -> str:
+    """Знайти регіон без урахування регістру й пробілів і повернути його написання з бази або "all".
+
+    Список допустимих береться з бази (stores.region), тож працює на будь-яких даних.
+    Невідомий регіон — ValueError з переліком допустимих значень.
+    """
+    wanted = region.strip().casefold()
+    if wanted == "all":
+        return "all"
+
+    query = "SELECT DISTINCT region FROM stores ORDER BY region"
+    try:
+        regions = [row[0] for row in conn.execute(query).fetchall()]
+    except sqlite3.Error as e:
+        raise ValueError(f"Не вдалося прочитати список регіонів: {e}") from e
+
+    for name in regions:
+        if name.casefold() == wanted:
+            return name
+
+    raise ValueError(f"Невідомий регіон {region!r}. Допустимі: {', '.join(regions)}, all")
+
+
 def load_sales_data(period: str, region: str) -> str:
-    """Завантажити зріз продажів за період і регіон (поки що: перевірка періоду проти даних)."""
+    """Завантажити зріз продажів за період і регіон (поки що: перевірка періоду й регіону)."""
     try:
         label, months = _parse_period(period)
         with closing(_connect()) as conn:
@@ -75,7 +98,8 @@ def load_sales_data(period: str, region: str) -> str:
             # Поза межами всієї бази — «немає даних»; усередині нуль продажів — це факт, а не прогалина.
             if months[0] < first_month or months[-1] > last_month:
                 return error(f"Немає даних за {label}: дані є за {first_month} … {last_month}")
+            region_name = _parse_region(conn, region)
     except ValueError as e:
         return error(str(e))
 
-    return ok({"period": label})
+    return ok({"period": label, "region": region_name})
