@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 from envelope import error, ok
 
@@ -36,10 +40,41 @@ def _parse_period(period: str) -> tuple[str, list[str]]:
     raise ValueError(f"Непідтримуваний період {period!r}: {PERIOD_FORMAT_HINT}")
 
 
-def load_sales_data(period: str, region: str) -> str:
-    """Завантажити зріз продажів за період і регіон (поки що лише розбір періоду)."""
+def _db_path() -> Path:
+    """Шлях до бази: SALES_DB_PATH або data/sales.db поруч із цим файлом.
+
+    Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
+    """
+    default_path = Path(__file__).resolve().parent / "data" / "sales.db"
+    return Path(os.environ.get("SALES_DB_PATH", default_path))
+
+
+def _connect() -> sqlite3.Connection:
+    """Відкрити базу лише для читання; відсутній файл — ValueError, а не нова порожня база."""
     try:
-        label, _months = _parse_period(period)
+        return sqlite3.connect(f"file:{_db_path().as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error as e:
+        raise ValueError(f"База даних недоступна: {e}") from e
+
+
+def _data_range(conn: sqlite3.Connection) -> tuple[str, str]:
+    """Перший і останній місяць замовлень у всій базі (без фільтрів), у форматі YYYY-MM."""
+    query = "SELECT substr(MIN(order_date), 1, 7), substr(MAX(order_date), 1, 7) FROM orders"
+    try:
+        return conn.execute(query).fetchone()
+    except sqlite3.Error as e:
+        raise ValueError(f"Не вдалося визначити період даних: {e}") from e
+
+
+def load_sales_data(period: str, region: str) -> str:
+    """Завантажити зріз продажів за період і регіон (поки що: перевірка періоду проти даних)."""
+    try:
+        label, months = _parse_period(period)
+        with closing(_connect()) as conn:
+            first_month, last_month = _data_range(conn)
+            # Поза межами всієї бази — «немає даних»; усередині нуль продажів — це факт, а не прогалина.
+            if months[0] < first_month or months[-1] > last_month:
+                return error(f"Немає даних за {label}: дані є за {first_month} … {last_month}")
     except ValueError as e:
         return error(str(e))
 
