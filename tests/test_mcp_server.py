@@ -117,13 +117,23 @@ class TestLoadSalesData:
     def test_period_is_normalized(self):
         assert ok(mcp_server.load_sales_data(" 2026-q1 ", "all"))["period"] == "2026-Q1"
 
+    @pytest.mark.parametrize("period", ["2025-01", "2025-09", "2025-10", "2026-09"])
+    def test_month_period_is_accepted(self, period):
+        """Місяць — рівно дві цифри, і з нулем попереду (01–09), і без (10–12)."""
+        assert ok(mcp_server.load_sales_data(period, "all"))["period"] == period
+
     def test_unknown_region_lists_allowed_values(self):
         message = err(mcp_server.load_sales_data("2026-Q1", "Львов"))
         assert all(region in message for region in REGIONS)
 
-    @pytest.mark.parametrize("period", ["Q1-2026", "2026-Q5", "2026-13", "2026", "", "2026-Q1; DROP TABLE orders"])
+    @pytest.mark.parametrize(
+        "period",
+        ["Q1-2026", "2026-Q5", "2026-13", "2026-1", "2026-00", "2026-", "2026", "", "2026-Q1; DROP TABLE orders"],
+    )
     def test_bad_period_format(self, period):
-        err(mcp_server.load_sales_data(period, "all"))
+        """Помилка вчить модель: у тексті — обидва допустимі формати з прикладами."""
+        message = err(mcp_server.load_sales_data(period, "all"))
+        assert "2026-Q1" in message and "2026-03" in message
 
     @pytest.mark.parametrize("period", ["2024-Q4", "2024-12", "2026-Q4", "2026-10"])
     def test_period_outside_data_names_available_range(self, period):
