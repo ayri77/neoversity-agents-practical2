@@ -90,7 +90,7 @@ def _parse_region(conn: sqlite3.Connection, region: str) -> str:
 
 
 def load_sales_data(period: str, region: str) -> str:
-    """Завантажити зріз продажів за період і регіон (поки що: перевірка періоду й регіону)."""
+    """Завантажити зріз продажів за період і регіон: замовлення за статусами, дати, кількість магазинів."""
     try:
         label, months = _parse_period(period)
         with closing(_connect()) as conn:
@@ -99,7 +99,41 @@ def load_sales_data(period: str, region: str) -> str:
             if months[0] < first_month or months[-1] > last_month:
                 return error(f"Немає даних за {label}: дані є за {first_month} … {last_month}")
             region_name = _parse_region(conn, region)
+
+            # Фільтр зрізу: у SQL потрапляють лише знаки «?», значення йдуть окремо в params.
+            month_marks = ", ".join("?" * len(months))
+            where = f"substr(o.order_date, 1, 7) IN ({month_marks})"
+            params = months.copy()
+            join = ""
+            if region_name != "all":
+                join = "JOIN stores AS s ON s.store_id = o.store_id"
+                where += " AND s.region = ?"
+                params.append(region_name)
+
+            # Статуси — з усієї бази, щоб статус без замовлень у зрізі був у відповіді з нулем, а не зникав.
+            statuses = [row[0] for row in conn.execute("SELECT DISTINCT status FROM orders ORDER BY status")]
+            query = f"SELECT o.status, COUNT(o.order_id) FROM orders AS o {join} WHERE {where} GROUP BY o.status"
+            counts = dict(conn.execute(query, params).fetchall())
+            orders_by_status = {status: counts.get(status, 0) for status in statuses}
+
+            query = (
+                "SELECT MIN(o.order_date), MAX(o.order_date), COUNT(DISTINCT o.store_id) "
+                f"FROM orders AS o {join} WHERE {where}"
+            )
+            date_from, date_to, stores = conn.execute(query, params).fetchone()
     except ValueError as e:
         return error(str(e))
+    except sqlite3.Error as e:
+        return error(f"Помилка запиту до бази: {e}")
 
-    return ok({"period": label, "region": region_name})
+    return ok(
+        {
+            "period": label,
+            "region": region_name,
+            "orders_by_status": orders_by_status,
+            "orders_total": sum(orders_by_status.values()),
+            "date_from": date_from,
+            "date_to": date_to,
+            "stores": stores,
+        }
+    )
