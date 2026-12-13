@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.coverage
+
+# секрети (ключ OpenAI, ключ tracing) — лише локально
+.env
+
+# стан агента (AsyncSqliteSaver) і службові файли SQLite
+*.sqlite
+*.sqlite-*
+
+# експорти dashboard (крок 1) і прогони — генеруються, не комітимо
+exports/
+runs/
