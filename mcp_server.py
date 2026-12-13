@@ -90,7 +90,7 @@ def _parse_region(conn: sqlite3.Connection, region: str) -> str:
 
 
 def load_sales_data(period: str, region: str) -> str:
-    """Завантажити зріз продажів за період і регіон: замовлення за статусами, дати, кількість магазинів."""
+    """Завантажити зріз продажів за період і регіон: виручка, замовлення за статусами, дати, магазини."""
     try:
         label, months = _parse_period(period)
         with closing(_connect()) as conn:
@@ -121,6 +121,15 @@ def load_sales_data(period: str, region: str) -> str:
                 f"FROM orders AS o {join} WHERE {where}"
             )
             date_from, date_to, stores = conn.execute(query, params).fetchone()
+
+            # Виручка — окремий запит по рядках: якщо приєднати order_items до підрахунку замовлень,
+            # замовлення з кількох рядків порахується кілька разів. Статус — частина визначення метрики.
+            query = (
+                "SELECT COALESCE(SUM(oi.quantity * oi.unit_price * (1 - oi.discount)), 0) "
+                f"FROM orders AS o JOIN order_items AS oi ON oi.order_id = o.order_id {join} "
+                f"WHERE {where} AND o.status = 'completed'"
+            )
+            revenue = conn.execute(query, params).fetchone()[0]
     except ValueError as e:
         return error(str(e))
     except sqlite3.Error as e:
@@ -135,5 +144,6 @@ def load_sales_data(period: str, region: str) -> str:
             "date_from": date_from,
             "date_to": date_to,
             "stores": stores,
+            "revenue": round(revenue, 2),
         }
     )
