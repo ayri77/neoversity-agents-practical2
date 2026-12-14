@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sqlite3
@@ -13,6 +14,9 @@ from contextlib import closing
 from pathlib import Path
 
 from envelope import error, ok
+
+# Скільки коментарів максимум віддає load_sales_data: токени моделі й обсяг даних за один виклик.
+MAX_COMMENTS = 30
 
 # Аргументи вже нормалізовані через .upper(), тому IGNORECASE не потрібен.
 QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
@@ -90,7 +94,11 @@ def _parse_region(conn: sqlite3.Connection, region: str) -> str:
 
 
 def load_sales_data(period: str, region: str) -> str:
-    """Завантажити зріз продажів за період і регіон: виручка, замовлення за статусами, дати, магазини."""
+    """Завантажити зріз продажів за період і регіон.
+
+    Повертає виручку, замовлення за статусами, дати, кількість магазинів і рівномірну вибірку коментарів
+    покупців (до 30, comments_total — скільки їх усього).
+    """
     try:
         label, months = _parse_period(period)
         with closing(_connect()) as conn:
@@ -130,6 +138,23 @@ def load_sales_data(period: str, region: str) -> str:
                 f"WHERE {where} AND o.status = 'completed'"
             )
             revenue = conn.execute(query, params).fetchone()[0]
+
+            # Коментарі — усіх статусів (скарги частіше у returned). Текст віддається як є: телефони й
+            # injection у ньому ловлять guardrails на кроці 4. Таблиця customers не приєднується — PII профілю
+            # не може потрапити у відповідь навіть випадково.
+            query = (
+                f"SELECT o.order_id, o.order_date, o.comment FROM orders AS o {join} "
+                f"WHERE {where} AND o.comment IS NOT NULL AND o.comment != '' ORDER BY o.order_date, o.order_id"
+            )
+            rows = conn.execute(query, params).fetchall()
+            comments_total = len(rows)
+            # Рівномірна вибірка за періодом (кожен step-й), а не перші MAX_COMMENTS: інакше аналіз зсунувся б
+            # на початок періоду. Крок не менший за 1: rows[::0] — помилка, коли коментарів немає.
+            step = max(math.ceil(comments_total / MAX_COMMENTS), 1)
+            comments = [
+                {"order_id": order_id, "date": order_date, "comment": comment}
+                for order_id, order_date, comment in rows[::step]
+            ]
     except ValueError as e:
         return error(str(e))
     except sqlite3.Error as e:
@@ -145,5 +170,7 @@ def load_sales_data(period: str, region: str) -> str:
             "date_to": date_to,
             "stores": stores,
             "revenue": round(revenue, 2),
+            "comments": comments,
+            "comments_total": comments_total,
         }
     )

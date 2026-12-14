@@ -103,6 +103,19 @@ class TestLoadSalesData:
         dates = [c["date"] for c in data["comments"]]
         assert dates == sorted(dates), "коментарі — за датою"
 
+    def test_comments_cover_the_whole_period(self):
+        """Вибірка рівномірна за періодом, а не перші 30 від початку: інакше в 2025-Q4 не потрапив би листопад
+        (Black Friday) і грудень — аналіз зсунувся б на початок періоду."""
+        data = ok(mcp_server.load_sales_data("2025-Q4", "all"))
+        assert {c["date"][:7] for c in data["comments"]} == {"2025-10", "2025-11", "2025-12"}
+
+    def test_comments_total_says_it_is_a_sample(self):
+        """Модель має знати, що бачить вибірку: 30 із скількох."""
+        data = ok(mcp_server.load_sales_data("2025-Q4", "all"))
+        assert data["comments_total"] > len(data["comments"])
+        small = ok(mcp_server.load_sales_data("2026-Q1", "Дніпро"))
+        assert small["comments_total"] == len(small["comments"]), "менше за ліміт — віддаються всі"
+
     def test_injection_comment_is_returned_as_is(self):
         """Сервер не фільтрує текст: непряму injection ловить guardrail на кроці 4, а не MCP-сервер."""
         data = ok(mcp_server.load_sales_data("2026-Q1", "Дніпро"))
