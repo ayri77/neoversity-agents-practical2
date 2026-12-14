@@ -70,6 +70,14 @@ def _data_range(conn: sqlite3.Connection) -> tuple[str, str]:
         raise ValueError(f"Не вдалося визначити період даних: {e}") from e
 
 
+def _ensure_period_in_data(conn: sqlite3.Connection, label: str, months: list[str]) -> None:
+    """Переконатися, що період лежить у межах даних; інакше ValueError з наявним діапазоном."""
+    first_month, last_month = _data_range(conn)
+    # Поза межами всієї бази — «немає даних»; усередині нуль продажів — це факт, а не прогалина.
+    if months[0] < first_month or months[-1] > last_month:
+        raise ValueError(f"Немає даних за {label}: дані є за {first_month} … {last_month}")
+
+
 def _parse_region(conn: sqlite3.Connection, region: str) -> str:
     """Знайти регіон без урахування регістру й пробілів і повернути його написання з бази або "all".
 
@@ -93,6 +101,16 @@ def _parse_region(conn: sqlite3.Connection, region: str) -> str:
     raise ValueError(f"Невідомий регіон {region!r}. Допустимі: {', '.join(regions)}, all")
 
 
+def _month_filter(months: list[str]) -> tuple[str, list[str]]:
+    """Умова WHERE за місяцями замовлення і її параметри (нова копія списку — її можна доповнювати).
+
+    ["2026-01", "2026-02"] -> ("substr(o.order_date, 1, 7) IN (?, ?)", ["2026-01", "2026-02"]).
+    """
+    # У SQL потрапляють лише знаки «?», значення йдуть окремо в params — захист від SQL-ін'єкцій.
+    month_marks = ", ".join("?" * len(months))
+    return f"substr(o.order_date, 1, 7) IN ({month_marks})", months.copy()
+
+
 def load_sales_data(period: str, region: str) -> str:
     """Завантажити зріз продажів за період і регіон.
 
@@ -102,16 +120,10 @@ def load_sales_data(period: str, region: str) -> str:
     try:
         label, months = _parse_period(period)
         with closing(_connect()) as conn:
-            first_month, last_month = _data_range(conn)
-            # Поза межами всієї бази — «немає даних»; усередині нуль продажів — це факт, а не прогалина.
-            if months[0] < first_month or months[-1] > last_month:
-                return error(f"Немає даних за {label}: дані є за {first_month} … {last_month}")
+            _ensure_period_in_data(conn, label, months)
             region_name = _parse_region(conn, region)
 
-            # Фільтр зрізу: у SQL потрапляють лише знаки «?», значення йдуть окремо в params.
-            month_marks = ", ".join("?" * len(months))
-            where = f"substr(o.order_date, 1, 7) IN ({month_marks})"
-            params = months.copy()
+            where, params = _month_filter(months)
             join = ""
             if region_name != "all":
                 join = "JOIN stores AS s ON s.store_id = o.store_id"
