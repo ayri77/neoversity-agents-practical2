@@ -79,6 +79,11 @@ ANOMALY_METRICS = ("revenue", "orders", "return_rate")
 STORE_LOW = 0.4
 STORE_HIGH = 2.5
 
+# Товар аномальний, якщо його частка повернень ≥ 3× загальної частки періоду. Але лише від 20 замовлень
+# із товаром: 2 повернення з 16 замовлень — це 12.5 %, проте це шум, а не брак.
+PRODUCT_MIN_ORDERS = 20
+PRODUCT_RETURN_FACTOR = 3
+
 # Аргументи вже нормалізовані через .upper(), тому IGNORECASE не потрібен.
 QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
 MONTH_PATTERN = re.compile(r"(\d{4})-(0[1-9]|1[0-2])")
@@ -376,6 +381,34 @@ def _all_months(conn: sqlite3.Connection) -> list[str]:
     return [month for (month,) in conn.execute(query).fetchall()]
 
 
+def _product_names(conn: sqlite3.Connection) -> dict[str, str]:
+    """Усі продукти {product_id: назва}, упорядковані за назвою — у цьому порядку йде вивід."""
+    query = "SELECT product_id, name FROM products ORDER BY name"
+    return dict(conn.execute(query).fetchall())
+
+
+def _order_counts(conn: sqlite3.Connection, months: list[str], group_expr: str) -> dict[str, dict[str, int]]:
+    """Замовлення періоду по групах: {група: {"returns": повернені, "total": усі статуси}}.
+
+    Віддає лічильники, а не готову частку: правилу товарів потрібна кількість замовлень (≥ 20),
+    а частку треба порівнювати точною — формула return_rate з METRICS уже округлена.
+    group_expr вставляється в SQL як є, тому береться лише з нашого коду, ніколи від моделі.
+    """
+    where, params = _month_filter(months)
+    # Таблиці ті самі, що в _kpi_rows, щоб група могла бути будь-яким виразом із GROUP_EXPR.
+    # Повтори від order_items прибирає COUNT(DISTINCT o.order_id) у цеглинках.
+    query = (
+        f"SELECT {group_expr} AS grp, {COUNT_RETURNED_ORDERS} AS returns, {COUNT_TOTAL_ORDERS} AS total "
+        "FROM orders AS o "
+        "JOIN order_items AS oi ON oi.order_id = o.order_id "
+        "JOIN stores AS s ON s.store_id = o.store_id "
+        "JOIN products AS p ON p.product_id = oi.product_id "
+        f"WHERE {where} GROUP BY grp ORDER BY grp"
+    )
+    rows = conn.execute(query, params).fetchall()
+    return {group: {"returns": returns, "total": total} for group, returns, total in rows}
+
+
 def detect_sales_anomalies(period: str, metric: str) -> str:
     """Знайти аномалії метрики в періоді: дні, місяці магазинів, товари з поверненнями.
 
@@ -430,6 +463,30 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
                                     "direction": "high" if value > STORE_HIGH * baseline else "low",
                                 }
                             )
+            elif metric == "return_rate":
+                # Товари з часткою повернень, що в рази вища за загальну. Ділимо в Python:
+                # так частка точна (без ROUND із METRICS) і без пастки цілочисельного ділення SQL.
+                # Знаменник не нуль: _ensure_period_in_data гарантує замовлення в періоді.
+                overall = _order_counts(conn, months, GROUP_EXPR["none"])["all"]
+                overall_rate = overall["returns"] / overall["total"]
+                product_counts = _order_counts(conn, months, "p.product_id")
+                for product_id, name in _product_names(conn).items():
+                    counts = product_counts.get(product_id)
+                    # Товару без продажів у періоді немає в результаті GROUP BY — і перевіряти нічого.
+                    if counts is None:
+                        continue
+                    rate = counts["returns"] / counts["total"]
+                    if counts["total"] < PRODUCT_MIN_ORDERS or rate < PRODUCT_RETURN_FACTOR * overall_rate:
+                        continue
+                    anomalies.append(
+                        {
+                            "dimension": "product",
+                            "key": name,
+                            "value": round(rate, 4),
+                            "baseline": round(overall_rate, 4),
+                            "direction": "high",
+                        }
+                    )
 
     except ValueError as e:
         return error(str(e))

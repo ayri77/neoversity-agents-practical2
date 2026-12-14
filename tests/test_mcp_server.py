@@ -286,6 +286,15 @@ class TestDetectSalesAnomalies:
         assert anomaly["value"] == pytest.approx(FACTS["defect_batch"]["return_rate_by_quarter"]["2026-Q2"], abs=1e-4)
         assert anomaly["value"] >= 3 * anomaly["baseline"]
 
+    def test_small_sample_product_is_not_anomaly(self):
+        """Менше 20 замовлень із товаром — це шум, навіть якщо частка повернень ≥ 3× загальної.
+
+        У 2025-01: Nordline Book 14 — 2 повернення з 19, Nordline Pad Air — 2 з 16.
+        """
+        products = keys(ok(mcp_server.detect_sales_anomalies("2025-01", "return_rate")), "product")
+        assert "Ноутбук Nordline Book 14" not in products
+        assert "Планшет Nordline Pad Air" not in products
+
     def test_no_defect_outside_its_quarter(self):
         data = ok(mcp_server.detect_sales_anomalies("2025-Q4", "return_rate"))
         assert keys(data, "product") == []
