@@ -17,6 +17,8 @@ from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
 
+from mcp.server.fastmcp import FastMCP
+
 from envelope import error, ok
 
 # Скільки коментарів максимум віддає load_sales_data: токени моделі й обсяг даних за один виклик.
@@ -114,6 +116,12 @@ EXPORT_FIELDS = {
 }
 # Рівень деталізації: один рядок на день × регіон × категорію × канал.
 EXPORT_DIMENSIONS = ("date", "region", "category", "channel")
+
+
+# Сервер MCP. @mcp.tool() лише реєструє функцію й повертає її ж, тож інструменти можна
+# викликати й напряму (так роблять тести). Опис інструмента для моделі — його docstring,
+# схема аргументів — його сигнатура.
+mcp = FastMCP("dashboard_assistant")
 
 
 def _parse_period(period: str) -> tuple[str, list[str]]:
@@ -237,6 +245,7 @@ def _kpi_rows(conn: sqlite3.Connection, months: list[str], metric: str, group_ex
     return [{"group": g, "value": v} for g, v in rows]
 
 
+@mcp.tool()
 def load_sales_data(period: str, region: str) -> str:
     """Завантажити зріз продажів за період і регіон.
 
@@ -314,6 +323,7 @@ def load_sales_data(period: str, region: str) -> str:
     )
 
 
+@mcp.tool()
 def calculate_kpis(period: str, metric: str, group_by: str) -> str:
     """Порахувати метрику за період у заданому розрізі.
 
@@ -432,6 +442,7 @@ def _order_counts(conn: sqlite3.Connection, months: list[str], group_expr: str) 
     return {group: {"returns": returns, "total": total} for group, returns, total in rows}
 
 
+@mcp.tool()
 def detect_sales_anomalies(period: str, metric: str) -> str:
     """Знайти аномалії метрики в періоді: дні, місяці магазинів, товари з поверненнями.
 
@@ -566,6 +577,7 @@ def _write_export(path: Path, fmt: str, rows: list[dict]) -> None:
             json.dump(rows, file, ensure_ascii=False, indent=2)
 
 
+@mcp.tool()
 def export_dashboard(report_name: str, format: str, period: str) -> str:
     """Експортувати плоску таблицю продажів періоду для Power BI у файл CSV або JSON.
 
@@ -605,3 +617,8 @@ def export_dashboard(report_name: str, format: str, period: str) -> str:
         return error(f"Не вдалося записати файл експорту: {e.strerror or e}")
 
     return ok({"path": str(path), "format": fmt, "period": label, "rows": len(rows)})
+
+
+if __name__ == "__main__":
+    # Транспорт stdio: stdout належить протоколу, тому в модулі жодного print — лише логи в stderr.
+    mcp.run()
