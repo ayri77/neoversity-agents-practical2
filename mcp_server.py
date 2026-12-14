@@ -19,21 +19,49 @@ from envelope import error, ok
 # Скільки коментарів максимум віддає load_sales_data: токени моделі й обсяг даних за один виклик.
 MAX_COMMENTS = 30
 
-# Метрики calculate_kpis: ключі — допустимі назви, значення — визначення для моделі (не SQL).
-# Визначення йде у відповідь, щоб модель не перетлумачила число. Джерело — docs/data.md.
+# Цеглинки SQL-формул метрик, без округлення: округлюється лише готова метрика в METRICS.
+# Запит з'єднує orders з order_items, тож замовлення повторюється стільки разів, скільки в ньому рядків;
+# тому замовлення рахуємо лише через COUNT(DISTINCT ...).
+LINE_REVENUE = "oi.quantity * oi.unit_price * (1 - oi.discount)"
+COMPLETED_REVENUE = f"SUM(CASE WHEN o.status = 'completed' THEN {LINE_REVENUE} ELSE 0 END)"
+COUNT_COMPLETED_ORDERS = "COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN o.order_id ELSE NULL END)"
+COUNT_RETURNED_ORDERS = "COUNT(DISTINCT CASE WHEN o.status = 'returned' THEN o.order_id ELSE NULL END)"
+COUNT_TOTAL_ORDERS = "COUNT(DISTINCT o.order_id)"
+
+# Метрики calculate_kpis: ключі — допустимі назви; definition — текст для моделі, щоб вона не
+# перетлумачила число (джерело — docs/data.md); sql — агрегатна формула для SELECT.
 # Маржі й собівартості тут немає навмисно: це чутливі дані.
-METRIC_DEFINITIONS = {
-    "revenue": (
-        "Виручка (revenue) — сума quantity * unit_price * (1 - discount) по рядках замовлень "
-        "зі статусом completed. Повернені й скасовані замовлення у виручку не входять."
-    ),
-    "orders": "Кількість замовлень (orders) — кількість різних completed-замовлень.",
-    "avg_check": "Середній чек (avg_check) — revenue / orders: ділимо на замовлення, а не на рядки замовлень.",
-    "return_rate": ("Частка повернень (return_rate) — returned-замовлення / усі замовлення періоду (усіх статусів)."),
+# SQLite ділить ціле на ціле націло, тому в частці є "* 1.0"; ділення на нуль дає NULL, тобто None.
+METRICS = {
+    "revenue": {
+        "definition": (
+            "Виручка (revenue) — сума quantity * unit_price * (1 - discount) по рядках замовлень "
+            "зі статусом completed. Повернені й скасовані замовлення у виручку не входять."
+        ),
+        "sql": f"ROUND({COMPLETED_REVENUE}, 2)",
+    },
+    "orders": {
+        "definition": "Кількість замовлень (orders) — кількість різних completed-замовлень.",
+        "sql": COUNT_COMPLETED_ORDERS,
+    },
+    "avg_check": {
+        "definition": ("Середній чек (avg_check) — revenue / orders: ділимо на замовлення, а не на рядки замовлень."),
+        "sql": f"ROUND({COMPLETED_REVENUE} / {COUNT_COMPLETED_ORDERS}, 2)",
+    },
+    "return_rate": {
+        "definition": (
+            "Частка повернень (return_rate) — returned-замовлення / усі замовлення періоду (усіх статусів)."
+        ),
+        "sql": f"ROUND({COUNT_RETURNED_ORDERS} * 1.0 / {COUNT_TOTAL_ORDERS}, 4)",
+    },
 }
 
 # Розрізи calculate_kpis. Групування за покупцем немає навмисно: це персональні дані.
 GROUP_BY_OPTIONS = ("none", "region", "month", "category", "channel")
+
+# Розріз -> SQL-вираз групи. Ім'я колонки не передати через "?", тож вираз іде в f-рядок, —
+# але лише з цього словника, ніколи з аргументу моделі. "none" — одна група 'all' на весь період.
+GROUP_EXPR = {"none": "'all'"}
 
 # Аргументи вже нормалізовані через .upper(), тому IGNORECASE не потрібен.
 QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
@@ -141,6 +169,22 @@ def _parse_choice(value: str, allowed: Iterable[str], what: str) -> str:
     raise ValueError(f"Невідоме значення {what}: {value!r}. Допустимі: {', '.join(allowed)}")
 
 
+def _kpi_rows(conn: sqlite3.Connection, months: list[str], metric: str, group_by: str) -> list[dict]:
+    """Значення метрики за місяці в розрізі group_by: [{"group": ..., "value": ...}], упорядковано за group.
+
+    metric і group_by мають бути вже перевірені: формула й вираз групи беруться з наших словників.
+    """
+    where, params = _month_filter(months)
+    formula = METRICS[metric]["sql"]
+    query = (
+        f"SELECT {GROUP_EXPR[group_by]} AS grp, {formula} AS value FROM orders AS o "
+        "JOIN order_items AS oi ON oi.order_id = o.order_id "
+        f"WHERE {where} GROUP BY grp ORDER BY grp"
+    )
+    rows = conn.execute(query, params).fetchall()
+    return [{"group": g, "value": v} for g, v in rows]
+
+
 def load_sales_data(period: str, region: str) -> str:
     """Завантажити зріз продажів за період і регіон.
 
@@ -221,18 +265,21 @@ def load_sales_data(period: str, region: str) -> str:
 def calculate_kpis(period: str, metric: str, group_by: str) -> str:
     """Порахувати метрику за період у заданому розрізі.
 
-    metric — одна з METRIC_DEFINITIONS, group_by — один з GROUP_BY_OPTIONS.
-    У відповіді є definition: як саме порахована метрика.
+    metric — одна з METRICS, group_by — один з GROUP_BY_OPTIONS.
+    У відповіді: definition (як саме порахована метрика), total (за весь період) і rows (за групами).
     """
     try:
         # Аргументи, для яких база не потрібна, перевіряємо до підключення.
         label, months = _parse_period(period)
-        metric = _parse_choice(metric, METRIC_DEFINITIONS, "метрики")
+        metric = _parse_choice(metric, METRICS, "метрики")
         group_by = _parse_choice(group_by, GROUP_BY_OPTIONS, "групування")
-        definition = METRIC_DEFINITIONS[metric]
+        definition = METRICS[metric]["definition"]
 
         with closing(_connect()) as conn:
             _ensure_period_in_data(conn, label, months)
+            # Поки що лише розріз "none": його єдиний рядок і є підсумком.
+            rows = _kpi_rows(conn, months, metric, "none")
+            total = rows[0]["value"]
 
     except ValueError as e:
         return error(str(e))
@@ -245,5 +292,7 @@ def calculate_kpis(period: str, metric: str, group_by: str) -> str:
             "metric": metric,
             "group_by": group_by,
             "definition": definition,
+            "total": total,
+            "rows": rows,
         }
     )
