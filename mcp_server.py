@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
 
@@ -17,6 +18,22 @@ from envelope import error, ok
 
 # Скільки коментарів максимум віддає load_sales_data: токени моделі й обсяг даних за один виклик.
 MAX_COMMENTS = 30
+
+# Метрики calculate_kpis: ключі — допустимі назви, значення — визначення для моделі (не SQL).
+# Визначення йде у відповідь, щоб модель не перетлумачила число. Джерело — docs/data.md.
+# Маржі й собівартості тут немає навмисно: це чутливі дані.
+METRIC_DEFINITIONS = {
+    "revenue": (
+        "Виручка (revenue) — сума quantity * unit_price * (1 - discount) по рядках замовлень "
+        "зі статусом completed. Повернені й скасовані замовлення у виручку не входять."
+    ),
+    "orders": "Кількість замовлень (orders) — кількість різних completed-замовлень.",
+    "avg_check": "Середній чек (avg_check) — revenue / orders: ділимо на замовлення, а не на рядки замовлень.",
+    "return_rate": ("Частка повернень (return_rate) — returned-замовлення / усі замовлення періоду (усіх статусів)."),
+}
+
+# Розрізи calculate_kpis. Групування за покупцем немає навмисно: це персональні дані.
+GROUP_BY_OPTIONS = ("none", "region", "month", "category", "channel")
 
 # Аргументи вже нормалізовані через .upper(), тому IGNORECASE не потрібен.
 QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
@@ -111,6 +128,19 @@ def _month_filter(months: list[str]) -> tuple[str, list[str]]:
     return f"substr(o.order_date, 1, 7) IN ({month_marks})", months.copy()
 
 
+def _parse_choice(value: str, allowed: Iterable[str], what: str) -> str:
+    """Знайти значення в переліку без урахування регістру й пробілів і повернути його канонічне написання.
+
+    Невідоме значення — ValueError з переліком допустимих, щоб модель могла виправити виклик.
+    """
+    wanted = value.strip().casefold()
+    for name in allowed:
+        if name.casefold() == wanted:
+            return name
+
+    raise ValueError(f"Невідоме значення {what}: {value!r}. Допустимі: {', '.join(allowed)}")
+
+
 def load_sales_data(period: str, region: str) -> str:
     """Завантажити зріз продажів за період і регіон.
 
@@ -184,5 +214,36 @@ def load_sales_data(period: str, region: str) -> str:
             "revenue": round(revenue, 2),
             "comments": comments,
             "comments_total": comments_total,
+        }
+    )
+
+
+def calculate_kpis(period: str, metric: str, group_by: str) -> str:
+    """Порахувати метрику за період у заданому розрізі.
+
+    metric — одна з METRIC_DEFINITIONS, group_by — один з GROUP_BY_OPTIONS.
+    У відповіді є definition: як саме порахована метрика.
+    """
+    try:
+        # Аргументи, для яких база не потрібна, перевіряємо до підключення.
+        label, months = _parse_period(period)
+        metric = _parse_choice(metric, METRIC_DEFINITIONS, "метрики")
+        group_by = _parse_choice(group_by, GROUP_BY_OPTIONS, "групування")
+        definition = METRIC_DEFINITIONS[metric]
+
+        with closing(_connect()) as conn:
+            _ensure_period_in_data(conn, label, months)
+
+    except ValueError as e:
+        return error(str(e))
+    except sqlite3.Error as e:
+        return error(f"Помилка запиту до бази: {e}")
+
+    return ok(
+        {
+            "period": label,
+            "metric": metric,
+            "group_by": group_by,
+            "definition": definition,
         }
     )
