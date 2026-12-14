@@ -10,6 +10,7 @@ import math
 import os
 import re
 import sqlite3
+import statistics
 from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
@@ -77,6 +78,9 @@ ANOMALY_METRICS = ("revenue", "orders", "return_rate")
 QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
 MONTH_PATTERN = re.compile(r"(\d{4})-(0[1-9]|1[0-2])")
 PERIOD_FORMAT_HINT = "очікується YYYY-QN (наприклад, 2026-Q1) або YYYY-MM (наприклад, 2026-03)"
+
+# Правило Тьюкі (логіка з практичної №1): значення поза [Q1 − 1.5·IQR, Q3 + 1.5·IQR] — викид.
+IQR_K = 1.5
 
 
 def _parse_period(period: str) -> tuple[str, list[str]]:
@@ -179,17 +183,18 @@ def _parse_choice(value: str, allowed: Iterable[str], what: str) -> str:
     raise ValueError(f"Невідоме значення {what}: {value!r}. Допустимі: {', '.join(allowed)}")
 
 
-def _kpi_rows(conn: sqlite3.Connection, months: list[str], metric: str, group_by: str) -> list[dict]:
-    """Значення метрики за місяці в розрізі group_by: [{"group": ..., "value": ...}], упорядковано за group.
+def _kpi_rows(conn: sqlite3.Connection, months: list[str], metric: str, group_expr: str) -> list[dict]:
+    """Значення метрики за місяці, згруповані за group_expr: [{"group": ..., "value": ...}], упорядковано за group.
 
-    metric і group_by мають бути вже перевірені: формула й вираз групи беруться з наших словників.
+    metric має бути вже перевірена: формула береться з METRICS. group_expr підставляється у SQL як є,
+    тож це вираз з нашого коду (GROUP_EXPR або константа), ніколи не аргумент моделі.
     """
     where, params = _month_filter(months)
     formula = METRICS[metric]["sql"]
     # Таблиці підключені завжди, щоб один запит служив усім розрізам. Рядки множить лише order_items;
     # stores (один магазин на замовлення) і products (один товар на рядок) нових повторів не дають.
     query = (
-        f"SELECT {GROUP_EXPR[group_by]} AS grp, {formula} AS value FROM orders AS o "
+        f"SELECT {group_expr} AS grp, {formula} AS value FROM orders AS o "
         "JOIN order_items AS oi ON oi.order_id = o.order_id "
         "JOIN stores AS s ON s.store_id = o.store_id "
         "JOIN products AS p ON p.product_id = oi.product_id "
@@ -293,8 +298,8 @@ def calculate_kpis(period: str, metric: str, group_by: str) -> str:
             _ensure_period_in_data(conn, label, months)
             # Підсумок — окремим запитом, а не сумою рядків: чеки й частки не додаються,
             # а замовлення з кількома категоріями є в кожній із них.
-            total = _kpi_rows(conn, months, metric, "none")[0]["value"]
-            rows = _kpi_rows(conn, months, metric, group_by)
+            total = _kpi_rows(conn, months, metric, GROUP_EXPR["none"])[0]["value"]
+            rows = _kpi_rows(conn, months, metric, GROUP_EXPR[group_by])
 
     except ValueError as e:
         return error(str(e))
@@ -313,6 +318,26 @@ def calculate_kpis(period: str, metric: str, group_by: str) -> str:
     )
 
 
+def _quantile(values: list[float], q: float) -> float:
+    """Квантиль методом exclusive (як statistics.quantiles за замовчуванням). Перенесено з практичної №1.
+
+    Позиція p = q·(n + 1) рахується з одиниці; дробова частина — крок до наступного елемента.
+    """
+    values_sorted = sorted(values)
+    d, j = math.modf(q * (len(values_sorted) + 1))
+    j = int(j)
+    if d == 0:  # позиція рівно на елементі; на останньому сусіда праворуч немає
+        return values_sorted[j - 1]
+    return values_sorted[j - 1] + d * (values_sorted[j] - values_sorted[j - 1])
+
+
+def _iqr_bounds(values: list[float]) -> tuple[float, float]:
+    """Межі норми за правилом Тьюкі: (Q1 − IQR_K·IQR, Q3 + IQR_K·IQR)."""
+    q1, q3 = _quantile(values, 0.25), _quantile(values, 0.75)
+    iqr = q3 - q1
+    return q1 - IQR_K * iqr, q3 + IQR_K * iqr
+
+
 def detect_sales_anomalies(period: str, metric: str) -> str:
     """Знайти аномалії метрики в періоді: дні, місяці магазинів, товари з поверненнями.
 
@@ -324,8 +349,27 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
         label, months = _parse_period(period)
         metric = _parse_choice(metric, ANOMALY_METRICS, "метрики")
 
+        anomalies = []
         with closing(_connect()) as conn:
             _ensure_period_in_data(conn, label, months)
+
+            if metric in ("revenue", "orders"):
+                # Дні періоду поза межами IQR; норма — медіана, бо середнє тягнуть угору ті самі викиди.
+                daily = _kpi_rows(conn, months, metric, "o.order_date")
+                values = [day["value"] for day in daily]
+                low, high = _iqr_bounds(values)
+                baseline = round(statistics.median(values), 2)
+                for day in daily:
+                    if not low <= day["value"] <= high:
+                        anomalies.append(
+                            {
+                                "dimension": "day",
+                                "key": day["group"],
+                                "value": day["value"],
+                                "baseline": baseline,
+                                "direction": "high" if day["value"] > high else "low",
+                            }
+                        )
 
     except ValueError as e:
         return error(str(e))
@@ -336,6 +380,6 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
         {
             "period": label,
             "metric": metric,
-            "anomalies": [],
+            "anomalies": anomalies,
         }
     )
