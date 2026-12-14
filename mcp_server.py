@@ -74,6 +74,11 @@ GROUP_EXPR = {
 # хибне "аномалій немає", а не чесне "так не вмію".
 ANOMALY_METRICS = ("revenue", "orders", "return_rate")
 
+# Місяць магазину аномальний, якщо він нижчий за 0.4× або вищий за 2.5× медіани всієї історії
+# магазину. Пороги широкі навмисно: ріст тренду й сезонність аномаліями не вважаються.
+STORE_LOW = 0.4
+STORE_HIGH = 2.5
+
 # Аргументи вже нормалізовані через .upper(), тому IGNORECASE не потрібен.
 QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
 MONTH_PATTERN = re.compile(r"(\d{4})-(0[1-9]|1[0-2])")
@@ -338,6 +343,39 @@ def _iqr_bounds(values: list[float]) -> tuple[float, float]:
     return q1 - IQR_K * iqr, q3 + IQR_K * iqr
 
 
+def _store_month_values(conn: sqlite3.Connection, metric: str) -> dict[str, dict[str, float]]:
+    """Метрика кожного магазину по місяцях усієї історії: {store_id: {"YYYY-MM": значення}}.
+
+    Без фільтра за періодом: норма магазину — медіана всієї його історії.
+    Місяців без продажів тут немає (GROUP BY не дає рядка для порожньої групи),
+    нулі для них підставляє споживач.
+    """
+    # Групуємо за store_id, а не за назвою: унікальність id гарантує PRIMARY KEY,
+    # а два магазини з однаковою назвою злилися б в один ряд.
+    query = (
+        f"SELECT o.store_id, substr(o.order_date, 1, 7) AS month, {METRICS[metric]['sql']} AS value "
+        "FROM orders AS o "
+        "LEFT JOIN order_items AS oi ON oi.order_id = o.order_id "
+        "GROUP BY o.store_id, month"
+    )
+    result = {}
+    for store_id, month, value in conn.execute(query).fetchall():
+        result.setdefault(store_id, {})[month] = value
+    return result
+
+
+def _store_names(conn: sqlite3.Connection) -> dict[str, str]:
+    """Усі магазини {store_id: назва}, упорядковані за назвою — у цьому порядку йде вивід."""
+    query = "SELECT store_id, name FROM stores ORDER BY name"
+    return dict(conn.execute(query).fetchall())
+
+
+def _all_months(conn: sqlite3.Connection) -> list[str]:
+    """Усі місяці історії продажів ("YYYY-MM") за зростанням."""
+    query = "SELECT DISTINCT substr(order_date, 1, 7) FROM orders ORDER BY 1"
+    return [month for (month,) in conn.execute(query).fetchall()]
+
+
 def detect_sales_anomalies(period: str, metric: str) -> str:
     """Знайти аномалії метрики в періоді: дні, місяці магазинів, товари з поверненнями.
 
@@ -358,7 +396,7 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
                 daily = _kpi_rows(conn, months, metric, "o.order_date")
                 values = [day["value"] for day in daily]
                 low, high = _iqr_bounds(values)
-                baseline = round(statistics.median(values), 2)
+                baseline = statistics.median(values)
                 for day in daily:
                     if not low <= day["value"] <= high:
                         anomalies.append(
@@ -366,10 +404,32 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
                                 "dimension": "day",
                                 "key": day["group"],
                                 "value": day["value"],
-                                "baseline": baseline,
+                                "baseline": round(baseline, 2),
                                 "direction": "high" if day["value"] > high else "low",
                             }
                         )
+
+                # Місяці магазинів проти медіани всієї їхньої історії. Обходимо таблицю stores,
+                # а не результат запиту, щоб магазин без жодного продажу теж потрапив у перевірку.
+                store_months = _store_month_values(conn, metric)
+                all_months = _all_months(conn)
+                for store_id, name in _store_names(conn).items():
+                    by_month = store_months.get(store_id, {})
+                    # Місяць без продажів — це факт (0), а не відсутність даних:
+                    # без нуля закритий магазин мав би завищену норму.
+                    baseline = statistics.median([by_month.get(month, 0) for month in all_months])
+                    for month in months:
+                        value = by_month.get(month, 0)
+                        if not STORE_LOW * baseline <= value <= STORE_HIGH * baseline:
+                            anomalies.append(
+                                {
+                                    "dimension": "store_month",
+                                    "key": f"{name} {month}",
+                                    "value": value,
+                                    "baseline": round(baseline, 2),
+                                    "direction": "high" if value > STORE_HIGH * baseline else "low",
+                                }
+                            )
 
     except ValueError as e:
         return error(str(e))

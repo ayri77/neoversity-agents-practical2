@@ -270,6 +270,15 @@ class TestDetectSalesAnomalies:
         anomaly = next(a for a in data["anomalies"] if a["dimension"] == "store_month")
         assert anomaly["value"] == 0 and anomaly["baseline"] > 0 and anomaly["direction"] == "low"
 
+    def test_store_baseline_counts_month_without_sales(self):
+        """Норма магазину — медіана всіх 21 місяця історії, і місяць без продажів у ній дорівнює 0.
+
+        Без нуля медіана була б 1230779.0: магазин виглядав би кращим, ніж він є.
+        """
+        data = ok(mcp_server.detect_sales_anomalies("2026-02", "revenue"))
+        anomaly = next(a for a in data["anomalies"] if a["dimension"] == "store_month")
+        assert anomaly["baseline"] == 1220967.5
+
     def test_defect_batch_found(self):
         data = ok(mcp_server.detect_sales_anomalies("2026-Q2", "return_rate"))
         assert keys(data, "product") == [FACTS["defect_batch"]["product"]]
