@@ -56,12 +56,17 @@ METRICS = {
     },
 }
 
-# Розрізи calculate_kpis. Групування за покупцем немає навмисно: це персональні дані.
-GROUP_BY_OPTIONS = ("none", "region", "month", "category", "channel")
-
-# Розріз -> SQL-вираз групи. Ім'я колонки не передати через "?", тож вираз іде в f-рядок, —
-# але лише з цього словника, ніколи з аргументу моделі. "none" — одна група 'all' на весь період.
-GROUP_EXPR = {"none": "'all'"}
+# Розрізи calculate_kpis: ключі — допустимі значення group_by, значення — SQL-вираз групи.
+# Ім'я колонки не передати через "?", тож вираз іде в f-рядок, — але лише з цього словника,
+# ніколи з аргументу моделі. "none" — одна група 'all' на весь період.
+# Групування за покупцем немає навмисно: це персональні дані.
+GROUP_EXPR = {
+    "none": "'all'",
+    "region": "s.region",
+    "month": "substr(o.order_date, 1, 7)",
+    "channel": "s.store_type",
+    "category": "p.category",
+}
 
 # Аргументи вже нормалізовані через .upper(), тому IGNORECASE не потрібен.
 QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
@@ -176,9 +181,13 @@ def _kpi_rows(conn: sqlite3.Connection, months: list[str], metric: str, group_by
     """
     where, params = _month_filter(months)
     formula = METRICS[metric]["sql"]
+    # Таблиці підключені завжди, щоб один запит служив усім розрізам. Рядки множить лише order_items;
+    # stores (один магазин на замовлення) і products (один товар на рядок) нових повторів не дають.
     query = (
         f"SELECT {GROUP_EXPR[group_by]} AS grp, {formula} AS value FROM orders AS o "
         "JOIN order_items AS oi ON oi.order_id = o.order_id "
+        "JOIN stores AS s ON s.store_id = o.store_id "
+        "JOIN products AS p ON p.product_id = oi.product_id "
         f"WHERE {where} GROUP BY grp ORDER BY grp"
     )
     rows = conn.execute(query, params).fetchall()
@@ -265,21 +274,22 @@ def load_sales_data(period: str, region: str) -> str:
 def calculate_kpis(period: str, metric: str, group_by: str) -> str:
     """Порахувати метрику за період у заданому розрізі.
 
-    metric — одна з METRICS, group_by — один з GROUP_BY_OPTIONS.
+    metric — один із ключів METRICS, group_by — один із ключів GROUP_EXPR.
     У відповіді: definition (як саме порахована метрика), total (за весь період) і rows (за групами).
     """
     try:
         # Аргументи, для яких база не потрібна, перевіряємо до підключення.
         label, months = _parse_period(period)
         metric = _parse_choice(metric, METRICS, "метрики")
-        group_by = _parse_choice(group_by, GROUP_BY_OPTIONS, "групування")
+        group_by = _parse_choice(group_by, GROUP_EXPR, "групування")
         definition = METRICS[metric]["definition"]
 
         with closing(_connect()) as conn:
             _ensure_period_in_data(conn, label, months)
-            # Поки що лише розріз "none": його єдиний рядок і є підсумком.
-            rows = _kpi_rows(conn, months, metric, "none")
-            total = rows[0]["value"]
+            # Підсумок — окремим запитом, а не сумою рядків: чеки й частки не додаються,
+            # а замовлення з кількома категоріями є в кожній із них.
+            total = _kpi_rows(conn, months, metric, "none")[0]["value"]
+            rows = _kpi_rows(conn, months, metric, group_by)
 
     except ValueError as e:
         return error(str(e))
