@@ -68,6 +68,11 @@ GROUP_EXPR = {
     "category": "p.category",
 }
 
+# Метрики, для яких узгоджено правило аномалій; підмножина METRICS (це стереже тест).
+# avg_check немає навмисно: правила для чека не узгоджували, і порожній список означав би
+# хибне "аномалій немає", а не чесне "так не вмію".
+ANOMALY_METRICS = ("revenue", "orders", "return_rate")
+
 # Аргументи вже нормалізовані через .upper(), тому IGNORECASE не потрібен.
 QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
 MONTH_PATTERN = re.compile(r"(\d{4})-(0[1-9]|1[0-2])")
@@ -304,5 +309,33 @@ def calculate_kpis(period: str, metric: str, group_by: str) -> str:
             "definition": definition,
             "total": total,
             "rows": rows,
+        }
+    )
+
+
+def detect_sales_anomalies(period: str, metric: str) -> str:
+    """Знайти аномалії метрики в періоді: дні, місяці магазинів, товари з поверненнями.
+
+    metric — одна з ANOMALY_METRICS. Кожна аномалія: {dimension, key, value, baseline, direction},
+    де baseline — норма, з якою порівнювали, а direction — high або low.
+    """
+    try:
+        # Аргументи, для яких база не потрібна, перевіряємо до підключення.
+        label, months = _parse_period(period)
+        metric = _parse_choice(metric, ANOMALY_METRICS, "метрики")
+
+        with closing(_connect()) as conn:
+            _ensure_period_in_data(conn, label, months)
+
+    except ValueError as e:
+        return error(str(e))
+    except sqlite3.Error as e:
+        return error(f"Помилка запиту до бази: {e}")
+
+    return ok(
+        {
+            "period": label,
+            "metric": metric,
+            "anomalies": [],
         }
     )

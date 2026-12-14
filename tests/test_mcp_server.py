@@ -304,6 +304,10 @@ class TestDetectSalesAnomalies:
     def test_metric_is_normalized(self):
         assert ok(mcp_server.detect_sales_anomalies("2026-q2", "RETURN_RATE"))["metric"] == "return_rate"
 
+    def test_anomaly_metrics_are_known_metrics(self):
+        """Правила аномалій беруть формули з METRICS — метрика без формули впала б з KeyError."""
+        assert set(mcp_server.ANOMALY_METRICS) <= set(mcp_server.METRICS)
+
 
 # --------------------------------------------------------------------------- export_dashboard
 
