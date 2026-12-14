@@ -92,6 +92,11 @@ PERIOD_FORMAT_HINT = "очікується YYYY-QN (наприклад, 2026-Q1)
 # Правило Тьюкі (логіка з практичної №1): значення поза [Q1 − 1.5·IQR, Q3 + 1.5·IQR] — викид.
 IQR_K = 1.5
 
+# Назва звіту стає іменем файлу, тому дозволяємо лише безпечні символи (білий список).
+# Чорний список ("..", "/", "\\") завжди щось пропустить: "C:report" на Windows — шлях на диску C:.
+EXPORT_NAME_PATTERN = re.compile(r"[a-z0-9_-]{1,60}")
+EXPORT_FORMATS = ("csv", "json")
+
 
 def _parse_period(period: str) -> tuple[str, list[str]]:
     """Розібрати період у пару (нормалізована мітка, місяці у форматі YYYY-MM).
@@ -500,3 +505,45 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
             "anomalies": anomalies,
         }
     )
+
+
+def _export_dir() -> Path:
+    """Тека експорту: EXPORT_DIR або exports/ поруч із цим файлом (exports/ не комітимо).
+
+    Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
+    """
+    default_dir = Path(__file__).resolve().parent / "exports"
+    return Path(os.environ.get("EXPORT_DIR", default_dir))
+
+
+def export_dashboard(report_name: str, format: str, period: str) -> str:
+    """Експортувати плоску таблицю продажів періоду для Power BI у файл CSV або JSON.
+
+    Єдиний інструмент, що змінює зовнішній світ, тому всі перевірки — до першої дії з диском:
+    за будь-якої помилки не створюється жоден файл, а наявний файл ніколи не перезаписується.
+    Аргумент зветься format, хоч і затіняє вбудовану функцію: цю назву модель бачить у схемі.
+    """
+    try:
+        # Аргументи, для яких база не потрібна, перевіряємо до підключення.
+        name = report_name.strip().lower()
+        if not EXPORT_NAME_PATTERN.fullmatch(name):
+            raise ValueError(
+                f"Неприпустима назва звіту: {report_name!r}. Дозволені лише a-z, 0-9, _ і -, до 60 символів"
+            )
+        fmt = _parse_choice(format, EXPORT_FORMATS, "формату")
+        label, months = _parse_period(period)
+
+        # Звіт, уже відкритий у Power BI, не можна мовчки замінити.
+        path = _export_dir() / f"{name}.{fmt}"
+        if path.exists():
+            raise ValueError(f"Файл {path.name} уже є в теці експорту, перезапис заборонено: оберіть іншу назву")
+
+        with closing(_connect()) as conn:
+            _ensure_period_in_data(conn, label, months)
+
+    except ValueError as e:
+        return error(str(e))
+    except sqlite3.Error as e:
+        return error(f"Помилка запиту до бази: {e}")
+
+    return error("Запис файлу ще не реалізовано")
