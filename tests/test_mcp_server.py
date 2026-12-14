@@ -378,6 +378,24 @@ class TestExportDashboard:
     def test_format_is_normalized(self):
         assert ok(mcp_server.export_dashboard("report", " CSV ", "2026-Q1"))["format"] == "csv"
 
+    def test_csv_has_no_blank_lines(self, export_dir):
+        """Без newline="" на Windows рядки CSV закінчуються \\r\\r\\n — у Excel/Power BI між ними порожні рядки."""
+        data = ok(mcp_server.export_dashboard("lines", "csv", "2026-Q1"))
+        assert b"\r\r\n" not in Path(data["path"]).read_bytes()
+
+    def test_missing_export_dir_is_created(self, export_dir, monkeypatch):
+        """Тека exports/ не комітиться, тож при першому експорті її ще немає."""
+        monkeypatch.setenv("EXPORT_DIR", str(export_dir / "new" / "nested"))
+        data = ok(mcp_server.export_dashboard("first", "json", "2026-Q1"))
+        assert Path(data["path"]).is_file()
+
+    def test_write_failure_comes_back_as_envelope(self, export_dir, monkeypatch):
+        """Помилка диска (тут: на місці теки лежить файл) — конверт error, а не виняток."""
+        blocker = export_dir / "blocker"
+        blocker.write_text("я файл, а не тека", encoding="utf-8")
+        monkeypatch.setenv("EXPORT_DIR", str(blocker))
+        err(mcp_server.export_dashboard("report", "csv", "2026-Q1"))
+
     def test_bad_period(self, export_dir):
         err(mcp_server.export_dashboard("report", "csv", "2026-Q4"))
         assert list(export_dir.iterdir()) == []

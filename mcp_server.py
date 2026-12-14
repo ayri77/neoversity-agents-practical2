@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import csv
+import json
 import math
 import os
 import re
@@ -96,6 +98,22 @@ IQR_K = 1.5
 # Чорний список ("..", "/", "\\") завжди щось пропустить: "C:report" на Windows — шлях на диску C:.
 EXPORT_NAME_PATTERN = re.compile(r"[a-z0-9_-]{1,60}")
 EXPORT_FORMATS = ("csv", "json")
+
+# Схема файлу експорту: колонка → SQL-вираз, у порядку колонок файлу. Схема фіксована, а не на вибір
+# моделі: звіт у Power BI прив'язаний до назв колонок, а з бази виходить лише перелічене (жодних PII).
+# Розрізи й формули беремо з GROUP_EXPR і METRICS, щоб не дублювати; дату туди не додаємо, бо ключі
+# GROUP_EXPR — це дозволені моделі значення group_by.
+EXPORT_FIELDS = {
+    "date": "o.order_date",
+    "region": GROUP_EXPR["region"],
+    "category": GROUP_EXPR["category"],
+    "channel": GROUP_EXPR["channel"],
+    "revenue": METRICS["revenue"]["sql"],
+    "orders": METRICS["orders"]["sql"],
+    "returned_orders": COUNT_RETURNED_ORDERS,
+}
+# Рівень деталізації: один рядок на день × регіон × категорію × канал.
+EXPORT_DIMENSIONS = ("date", "region", "category", "channel")
 
 
 def _parse_period(period: str) -> tuple[str, list[str]]:
@@ -511,9 +529,41 @@ def _export_dir() -> Path:
     """Тека експорту: EXPORT_DIR або exports/ поруч із цим файлом (exports/ не комітимо).
 
     Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
+    Теку не створює: функція відповідає на питання, а не змінює диск.
     """
     default_dir = Path(__file__).resolve().parent / "exports"
     return Path(os.environ.get("EXPORT_DIR", default_dir))
+
+
+def _export_rows(conn: sqlite3.Connection, months: list[str]) -> list[dict]:
+    """Рядки експорту за місяці періоду: словники з ключами EXPORT_FIELDS у їхньому порядку."""
+    where, params = _month_filter(months)
+    # SELECT і ключі рядків збираються одним обходом EXPORT_FIELDS, тож n-те значення кортежу
+    # гарантовано належить n-й колонці. Назви колонок ідуть у SQL як аліаси: вони з нашої константи.
+    columns = ", ".join(f"{sql} AS {column}" for column, sql in EXPORT_FIELDS.items())
+    groups = ", ".join(EXPORT_DIMENSIONS)
+    query = (
+        f"SELECT {columns} FROM orders AS o "
+        "JOIN order_items AS oi ON oi.order_id = o.order_id "
+        "JOIN stores AS s ON s.store_id = o.store_id "
+        "JOIN products AS p ON p.product_id = oi.product_id "
+        f"WHERE {where} GROUP BY {groups} ORDER BY {groups}"
+    )
+    return [dict(zip(EXPORT_FIELDS, row, strict=True)) for row in conn.execute(query, params).fetchall()]
+
+
+def _write_export(path: Path, fmt: str, rows: list[dict]) -> None:
+    """Записати рядки у файл CSV або JSON. Тека має існувати; помилки диска — OSError."""
+    if fmt == "csv":
+        # newline="": модуль csv сам пише \r\n, без цього Windows додасть ще \r — порожні рядки в Excel.
+        with path.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=EXPORT_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+    else:
+        # ensure_ascii=False: "Київ" лишається читабельним, а не \u041a\u0438...
+        with path.open("w", encoding="utf-8") as file:
+            json.dump(rows, file, ensure_ascii=False, indent=2)
 
 
 def export_dashboard(report_name: str, format: str, period: str) -> str:
@@ -540,10 +590,18 @@ def export_dashboard(report_name: str, format: str, period: str) -> str:
 
         with closing(_connect()) as conn:
             _ensure_period_in_data(conn, label, months)
+            rows = _export_rows(conn, months)
+
+        # Диск — лише тут, після всіх перевірок і вже закритої бази.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_export(path, fmt, rows)
 
     except ValueError as e:
         return error(str(e))
     except sqlite3.Error as e:
         return error(f"Помилка запиту до бази: {e}")
+    except OSError as e:
+        # Немає прав, диск заповнений, на місці теки лежить файл. strerror — без повного шляху.
+        return error(f"Не вдалося записати файл експорту: {e.strerror or e}")
 
-    return error("Запис файлу ще не реалізовано")
+    return ok({"path": str(path), "format": fmt, "period": label, "rows": len(rows)})
