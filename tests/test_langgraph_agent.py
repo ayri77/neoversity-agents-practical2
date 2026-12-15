@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import date
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -193,7 +195,8 @@ async def test_tool_error_returns_to_model_not_crash(tools):
     assert isinstance(messages[-1], AIMessage) and not messages[-1].tool_calls
 
 
-async def test_system_prompt_first_on_every_step_but_not_in_history(tools):
+async def test_system_prompt_first_on_every_step_but_not_in_history(tools, monkeypatch):
+    monkeypatch.setattr(langgraph_agent, "today", lambda: date(2026, 12, 15))
     model = scripted(
         call("calculate_kpis", {"period": "2026-q1", "metric": "orders", "group_by": "none"}),
         AIMessage("готово"),
@@ -202,7 +205,7 @@ async def test_system_prompt_first_on_every_step_but_not_in_history(tools):
     assert len(model.seen) == 2
     for seen in model.seen:
         assert isinstance(seen[0], SystemMessage)
-        assert seen[0].content == langgraph_agent.SYSTEM_PROMPT
+        assert seen[0].content == langgraph_agent.SYSTEM_PROMPT.format(today="2026-12-15")
     assert not any(isinstance(m, SystemMessage) for m in messages)
 
 
@@ -210,3 +213,30 @@ def test_build_agent_without_tools_fails_early():
     # Без інструментів граф зібрався б, а помилка проявилася б лише в розмові — ловимо одразу.
     with pytest.raises(ValueError):
         langgraph_agent.build_agent(scripted(AIMessage("ок")), [])
+
+
+# --- Крок 2.3: системний промпт ---
+
+
+def test_prompt_names_the_calculation_separator():
+    # Інтерфейс шукає блок розрахунку за цим рядком: змінив константу — промпт має змінитися теж.
+    assert f"рядок {langgraph_agent.CALCULATION_SEPARATOR}." in langgraph_agent.SYSTEM_PROMPT
+
+
+def test_prompt_has_no_hardcoded_years():
+    # Дата приходить у {today}, період даних — від сервера; рік у тексті застарів би.
+    assert "{today}" in langgraph_agent.SYSTEM_PROMPT
+    assert re.search(r"\b20\d\d\b", langgraph_agent.SYSTEM_PROMPT) is None
+
+
+async def test_date_is_taken_on_every_model_call(tools, monkeypatch):
+    # Не під час імпорту: процес агента може жити довше за добу, і дата застаріла б.
+    days = iter([date(2026, 12, 15), date(2026, 12, 16)])
+    monkeypatch.setattr(langgraph_agent, "today", lambda: next(days))
+    model = scripted(
+        call("calculate_kpis", {"period": "2026-q1", "metric": "orders", "group_by": "none"}),
+        AIMessage("готово"),
+    )
+    await run(model, tools, "Скільки замовлень у 2026-Q1?")
+    assert "Сьогодні 2026-12-15." in model.seen[0][0].content
+    assert "Сьогодні 2026-12-16." in model.seen[1][0].content
