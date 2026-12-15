@@ -29,4 +29,4 @@ asyncio_default_fixture_loop_scope = "function"
 line-length = 120
 
 [tool.ruff.lint.isort]
-known-first-party = ["mcp_server", "envelope"]
+known-first-party = ["mcp_server", "envelope", "langgraph_agent"]
