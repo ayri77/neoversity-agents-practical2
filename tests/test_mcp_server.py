@@ -456,6 +456,46 @@ class TestMcpProtocol:
         for tool in tools:
             assert tool.description and len(tool.description) > 40, f"{tool.name}: опис для моделі з docstring"
 
+    async def test_descriptions_speak_to_the_model(self):
+        """Опис інструмента — це промпт: модель має знайти в ньому всі допустимі значення фіксованих
+        аргументів і формат періоду, а не імена констант із нашого коду."""
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        async with create_connected_server_and_client_session(mcp_server.mcp) as session:
+            tools = {t.name: t.description for t in (await session.list_tools()).tools}
+        expected = {
+            "calculate_kpis": [*mcp_server.METRICS, *mcp_server.GROUP_EXPR],
+            "detect_sales_anomalies": list(mcp_server.ANOMALY_METRICS),
+            "export_dashboard": list(mcp_server.EXPORT_FORMATS),
+        }
+        for name, values in expected.items():
+            missing = [v for v in values if v not in tools[name]]
+            assert not missing, f"{name}: в описі немає допустимих значень {missing}"
+        for name, description in tools.items():
+            assert "YYYY-QN" in description and "YYYY-MM" in description, f"{name}: немає формату періоду"
+            for constant in ("METRICS", "GROUP_EXPR", "ANOMALY_METRICS", "EXPORT_FORMATS"):
+                assert constant not in description, f"{name}: модель не знає, що таке {constant}"
+
+    async def test_descriptions_match_thresholds(self):
+        """Числа в описах записані текстом: змінив константу — тест укаже, який абзац перечитати.
+        Шукаємо число разом з одиницею, бо голі «3» чи «20» трапляються в прикладах дат."""
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        async with create_connected_server_and_client_session(mcp_server.mcp) as session:
+            tools = {t.name: t.description for t in (await session.list_tools()).tools}
+        expected = {
+            "detect_sales_anomalies": [
+                f"{mcp_server.STORE_LOW}×",
+                f"{mcp_server.STORE_HIGH}×",
+                f"{mcp_server.PRODUCT_RETURN_FACTOR}×",
+                f"{mcp_server.PRODUCT_MIN_ORDERS}+ замовлен",
+            ],
+            "load_sales_data": [f"до {mcp_server.MAX_COMMENTS} коментарів"],
+        }
+        for name, fragments in expected.items():
+            missing = [f for f in fragments if f not in tools[name]]
+            assert not missing, f"{name}: опис розійшовся з константами {missing}"
+
     async def test_tool_arguments_schema(self):
         from mcp.shared.memory import create_connected_server_and_client_session
 
