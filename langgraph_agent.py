@@ -4,20 +4,25 @@
 окремим процесом і говорить із ним протоколом MCP через stdio (langchain-mcp-adapters).
 Граф — цикл ReAct: модель вирішує, які інструменти викликати, вузол інструментів виконує їх
 через сервер і повертає результати моделі, доки та не дасть остаточну відповідь.
+
+Запуск діалогу: python langgraph_agent.py (потрібен .env з OPENAI_API_KEY і OPENAI_MODEL).
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from functools import partial
 from pathlib import Path
 
+from dotenv import load_dotenv
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from mcp.client.stdio import get_default_environment
@@ -161,3 +166,35 @@ def build_agent(model: BaseChatModel, tools: list[BaseTool]) -> Runnable:
     builder.add_conditional_edges("agent", route, ["tools", END])
     builder.add_edge("tools", "agent")
     return builder.compile()
+
+
+async def main() -> None:
+    """Діалог з агентом у консолі: порожній рядок або exit — вихід."""
+    # .env читаємо тут, а не під час імпорту: тести імпортують модуль і ключа бачити не повинні.
+    load_dotenv()
+    # Перевіряємо самі: без імені ChatOpenAI мовчки взяв би власну модель за замовчуванням.
+    # not ловить і відсутню змінну, і порожній рядок OPENAI_MODEL= з .env.example.
+    model_name = os.getenv("OPENAI_MODEL")
+    if not model_name:
+        sys.exit("Не задано OPENAI_MODEL у .env (див. .env.example)")
+
+    # Налаштування — один раз до циклу: get_sales_tools запускає сервер, граф збирається не щоходу.
+    # temperature=0: те саме питання має давати той самий розрахунок.
+    model = ChatOpenAI(model=model_name, temperature=0)
+    graph = build_agent(model, await get_sales_tools())
+
+    history: list[BaseMessage] = []
+    while True:
+        # input() чекає людину блокуюче; в окремому потоці він не зупиняє цикл подій.
+        question = (await asyncio.to_thread(input, "> ")).strip()
+        if question in ("", "exit"):
+            break
+        history.append(HumanMessage(question))
+        result = await graph.ainvoke({"messages": history})
+        # Граф повертає всю розмову: передане плюс нове. Тому замінюємо, а не дописуємо.
+        history = result["messages"]
+        print(history[-1].content)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -240,3 +240,65 @@ async def test_date_is_taken_on_every_model_call(tools, monkeypatch):
     await run(model, tools, "Скільки замовлень у 2026-Q1?")
     assert "Сьогодні 2026-12-15." in model.seen[0][0].content
     assert "Сьогодні 2026-12-16." in model.seen[1][0].content
+
+
+# --- Крок 2.4: діалог у консолі ---
+#
+# Контракт main(): .env → модель з OPENAI_MODEL → інструменти й граф один раз → цикл реплік.
+# Історія передається моделі цілком на кожному ході; порожній рядок або exit — вихід.
+# Справжні OpenAI, .env і консоль підміняємо: тест не ходить у мережу й не читає ключ.
+
+
+@pytest.fixture
+def console(monkeypatch):
+    """Підмінити .env, модель і консоль; повертає функцію, що задає репліки користувача."""
+    monkeypatch.setattr(langgraph_agent, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+
+    created = []  # скільки разів створено модель: налаштування — один раз, а не на кожному ході
+
+    def setup(model, *lines):
+        monkeypatch.setattr(langgraph_agent, "ChatOpenAI", lambda **kwargs: created.append(model) or model)
+        replies = iter(lines)
+
+        def fake_input(prompt=""):
+            # Явна помилка замість StopIteration, який asyncio.to_thread перетворив би на незрозумілий RuntimeError.
+            reply = next(replies, None)
+            assert reply is not None, "input() викликано, а реплік у сценарії більше немає"
+            return reply
+
+        monkeypatch.setattr("builtins.input", fake_input)
+        return created
+
+    return setup
+
+
+@pytest.mark.parametrize("stop_word", ["", "exit"])
+async def test_dialogue_keeps_history(console, capsys, stop_word):
+    model = scripted(AIMessage("Виручка 100. Хто ви?"), AIMessage("Зрозумів: коротко."))
+    created = console(model, "Яка виручка?", "керівник, коротко", stop_word)
+
+    await langgraph_agent.main()
+
+    # Модель, інструменти й граф — до циклу: інакше кожен хід заново запускав би сервер і збирав граф.
+    assert len(created) == 1
+
+    # Другий хід бачить усю розмову, а не лише останню репліку — інакше «хто ви?» нема куди відповісти.
+    assert len(model.seen) == 2
+    assert [m.content for m in model.seen[1][1:]] == ["Яка виручка?", "Виручка 100. Хто ви?", "керівник, коротко"]
+    printed = capsys.readouterr().out
+    assert "Виручка 100. Хто ви?" in printed and "Зрозумів: коротко." in printed
+
+
+@pytest.mark.parametrize("value", [None, ""])
+async def test_missing_model_name_stops_with_clear_message(console, monkeypatch, value):
+    # None — змінної немає; "" — рядок OPENAI_MODEL= без значення, як у .env.example.
+    if value is None:
+        monkeypatch.delenv("OPENAI_MODEL")
+    else:
+        monkeypatch.setenv("OPENAI_MODEL", value)
+    # Жодної репліки: про помилку налаштування дізнаємося до першого питання, а не після нього.
+    console(scripted(AIMessage("не має дійти")))
+    # Без перевірки ChatOpenAI тихо взяв би власну модель за замовчуванням — не ту, що в .env.
+    with pytest.raises(SystemExit, match="OPENAI_MODEL"):
+        await langgraph_agent.main()

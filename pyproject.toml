@@ -10,6 +10,7 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=3.2.0",
     "mcp>=1.30.0",
     "pydantic>=2.12.5",
+    "python-dotenv>=1.2.4",
 ]
 
 [dependency-groups]
