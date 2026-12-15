@@ -476,6 +476,24 @@ class TestMcpProtocol:
             for constant in ("METRICS", "GROUP_EXPR", "ANOMALY_METRICS", "EXPORT_FORMATS"):
                 assert constant not in description, f"{name}: модель не знає, що таке {constant}"
 
+    async def test_tool_annotations(self):
+        """Політика HITL (крок 5) читатиме прапорці, тож вони мають бути явними й правдивими:
+        пише лише експорт, перезапису немає, у зовнішній світ не ходить ніхто."""
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        async with create_connected_server_and_client_session(mcp_server.mcp) as session:
+            tools = {t.name: t.annotations for t in (await session.list_tools()).tools}
+        flags = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+        for name, hints in tools.items():
+            assert hints is not None, f"{name}: немає анотацій"
+            unset = [f for f in flags if getattr(hints, f) is None]
+            assert not unset, f"{name}: незадані прапорці {unset} означали б песимістичні усталені значення"
+            assert hints.openWorldHint is False, f"{name}: світ інструмента закритий"
+        writers = {name for name, a in tools.items() if not a.readOnlyHint}
+        assert writers == {"export_dashboard"}
+        assert tools["export_dashboard"].destructiveHint is False  # перезапис заборонено
+        assert tools["export_dashboard"].idempotentHint is True  # повтор впирається в зайняте ім'я
+
     async def test_descriptions_match_thresholds(self):
         """Числа в описах записані текстом: змінив константу — тест укаже, який абзац перечитати.
         Шукаємо число разом з одиницею, бо голі «3» чи «20» трапляються в прикладах дат."""

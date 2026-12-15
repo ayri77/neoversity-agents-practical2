@@ -18,6 +18,7 @@ from contextlib import closing
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from envelope import error, ok
 
@@ -122,6 +123,11 @@ EXPORT_DIMENSIONS = ("date", "region", "category", "channel")
 # викликати й напряму (так роблять тести). Опис інструмента для моделі — його docstring,
 # схема аргументів — його сигнатура.
 mcp = FastMCP("dashboard_assistant")
+
+# Як інструмент діє на оточення — клієнт (на кроці 5 — граф із HITL) вирішує за цими прапорцями,
+# а не за іменем інструмента. Задаємо всі чотири явно: усталені значення песимістичні
+# (змінює, руйнує, відкритий світ). Це лише підказки: перевірки в коді інструментів лишаються.
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
 
 def _parse_period(period: str) -> tuple[str, list[str]]:
@@ -247,7 +253,7 @@ def _kpi_rows(conn: sqlite3.Connection, months: list[str], metric: str, group_ex
 
 # "all" зарезервоване під «усі регіони»: регіон із такою назвою в даних був би недосяжний.
 # Прийнято як відоме обмеження — у наших даних п'ять міст. Число коментарів в описі стереже тест.
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def load_sales_data(period: str, region: str) -> str:
     """Огляд одного регіону (або всіх) за місяць чи квартал: замовлення за статусами, виручка, дати,
     кількість магазинів і вибірка коментарів покупців. Це єдине джерело коментарів. Викликай, коли
@@ -344,7 +350,7 @@ def load_sales_data(period: str, region: str) -> str:
 
 # Docstring нижче — опис інструмента для моделі (FastMCP бере його як description), тож значення
 # аргументів у ньому перелічені словами, а не іменами констант; тест стереже збіг із METRICS і GROUP_EXPR.
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def calculate_kpis(period: str, metric: str, group_by: str) -> str:
     """Порахувати один показник продажів за місяць або квартал: підсумок за період і розбивку за групами.
 
@@ -481,7 +487,7 @@ def _order_counts(conn: sqlite3.Connection, months: list[str], group_expr: str) 
 
 # Пороги в описі (0.4×, 2.5×, 3×, 20 замовлень) — це STORE_LOW, STORE_HIGH, PRODUCT_RETURN_FACTOR
 # і PRODUCT_MIN_ORDERS. Збіг стереже тест: змінив константу — перечитай увесь абзац, а не лише число.
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def detect_sales_anomalies(period: str, metric: str) -> str:
     """Знайти незвичні значення за місяць або квартал: дні, місяці магазинів чи товари, що різко
     вибиваються з норми. Викликай, коли питають «що пішло не так», «чи є дивні відхилення»,
@@ -643,7 +649,11 @@ def _write_export(path: Path, fmt: str, rows: list[dict]) -> None:
 # Аргумент зветься format, хоч і затіняє вбудовану функцію: цю назву модель бачить у схемі.
 # Згоди користувача опис не просить навмисно: підтвердження робить граф агента (крок 5, HITL),
 # інакше користувача питали б двічі. Колонки в описі мають збігатися з EXPORT_FIELDS.
-@mcp.tool()
+# Прапорці: пише файл; лише додає (перезапис заборонено); повтор із тими самими аргументами
+# впирається в зайняте ім'я й нічого не змінює — тож ідемпотентний; світ закритий (наша тека).
+@mcp.tool(
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+)
 def export_dashboard(report_name: str, format: str, period: str) -> str:
     """Записати денні дані продажів за період у файл CSV або JSON. Викликай лише тоді, коли
     користувач прямо просить вивантаження чи файл; цифри й порівняння давай у відповіді через
