@@ -16,6 +16,9 @@ from __future__ import annotations
 import json
 
 import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from pydantic import Field
 
 import langgraph_agent
 
@@ -100,3 +103,110 @@ async def test_server_starts_from_any_directory(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     names = {tool.name for tool in await langgraph_agent.get_sales_tools()}
     assert names == TOOL_NAMES
+
+
+# --- Крок 2.2: граф агента на підробленій моделі (без OpenAI) ---
+#
+# Контракт: build_agent(model, tools) повертає скомпільований граф LangGraph із циклом ReAct:
+# модель → (є виклики інструментів?) → інструменти → знову модель → ... → відповідь без викликів = кінець.
+# Модель передається ззовні, а не створюється всередині: тест дає сценарну модель, живий запуск — ChatOpenAI.
+# Системний промпт (SYSTEM_PROMPT) іде моделі першим повідомленням на кожному кроці, але в історію не пишеться.
+
+
+class ScriptedModel(GenericFakeChatModel):
+    """Модель за сценарієм: віддає заготовлені відповіді по черзі й запам'ятовує, що їй показали.
+
+    Справжня модель уміє bind_tools — підробна з коробки ні (NotImplementedError), тож додаємо:
+    запам'ятовуємо імена інструментів і повертаємо себе ж.
+    """
+
+    seen: list = Field(default_factory=list)
+    bound_tools: list = Field(default_factory=list)
+
+    def bind_tools(self, tools, **kwargs):
+        self.bound_tools = [tool.name for tool in tools]
+        return self
+
+    def invoke(self, *args, **kwargs):
+        # Граф викликається асинхронно, тож і модель — лише через ainvoke. Синхронний invoke у вузлі
+        # LangGraph мовчки виконав би в окремому потоці: працює, але це вже не async-агент із плану.
+        raise AssertionError("вузол моделі має бути async і викликати await ...ainvoke(...)")
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.seen.append(list(messages))
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def scripted(*replies: AIMessage) -> ScriptedModel:
+    return ScriptedModel(messages=iter(replies))
+
+
+def call(name: str, args: dict, call_id: str = "call_1") -> AIMessage:
+    """Відповідь моделі, що просить викликати інструмент (так її віддає й справжня модель)."""
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+async def run(model, tools, question: str) -> list:
+    agent = langgraph_agent.build_agent(model, list(tools.values()))
+    result = await agent.ainvoke({"messages": [HumanMessage(question)]})
+    return result["messages"]
+
+
+async def test_answer_without_tools_ends_graph(tools):
+    model = scripted(AIMessage("Привіт! Я рахую показники продажів."))
+    messages = await run(model, tools, "Привіт")
+    assert [type(m) for m in messages] == [HumanMessage, AIMessage]
+    assert messages[-1].content == "Привіт! Я рахую показники продажів."
+
+
+async def test_model_sees_all_tools(tools):
+    model = scripted(AIMessage("ок"))
+    await run(model, tools, "Привіт")
+    assert set(model.bound_tools) == TOOL_NAMES
+
+
+async def test_tool_call_goes_to_server_and_back_to_model(tools):
+    model = scripted(
+        call("calculate_kpis", {"period": "2026-q1", "metric": "revenue", "group_by": "none"}),
+        AIMessage("Виручка за 2026-Q1 порахована."),
+    )
+    messages = await run(model, tools, "Яка виручка за перший квартал 2026?")
+
+    assert [type(m) for m in messages] == [HumanMessage, AIMessage, ToolMessage, AIMessage]
+    tool_message = messages[2]
+    assert tool_message.tool_call_id == "call_1"
+    assert envelope(tool_message.content)["data"]["period"] == "2026-Q1"
+    # Другий виклик моделі бачить результат інструмента — інакше їй нема з чого відповідати.
+    assert any(isinstance(m, ToolMessage) for m in model.seen[1])
+
+
+async def test_tool_error_returns_to_model_not_crash(tools):
+    model = scripted(
+        call("calculate_kpis", {"period": "2026", "metric": "revenue", "group_by": "none"}),
+        call("calculate_kpis", {"period": "2026-Q1", "metric": "revenue", "group_by": "none"}, "call_2"),
+        AIMessage("Виправила період і порахувала."),
+    )
+    messages = await run(model, tools, "Яка виручка за 2026?")
+    tool_messages = [m for m in messages if isinstance(m, ToolMessage)]
+    assert envelope(tool_messages[0].content)["status"] == "error"
+    assert envelope(tool_messages[1].content)["status"] == "ok"
+    assert isinstance(messages[-1], AIMessage) and not messages[-1].tool_calls
+
+
+async def test_system_prompt_first_on_every_step_but_not_in_history(tools):
+    model = scripted(
+        call("calculate_kpis", {"period": "2026-q1", "metric": "orders", "group_by": "none"}),
+        AIMessage("готово"),
+    )
+    messages = await run(model, tools, "Скільки замовлень у 2026-Q1?")
+    assert len(model.seen) == 2
+    for seen in model.seen:
+        assert isinstance(seen[0], SystemMessage)
+        assert seen[0].content == langgraph_agent.SYSTEM_PROMPT
+    assert not any(isinstance(m, SystemMessage) for m in messages)
+
+
+def test_build_agent_without_tools_fails_early():
+    # Без інструментів граф зібрався б, а помилка проявилася б лише в розмові — ловимо одразу.
+    with pytest.raises(ValueError):
+        langgraph_agent.build_agent(scripted(AIMessage("ок")), [])
