@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import date
@@ -254,6 +255,44 @@ def test_v2_takes_detail_from_code_and_does_not_ask():
     # Команди, які промпт підказує користувачу, — ті самі, що обробляє код.
     for level in prompts.DETAIL_LEVELS:
         assert f"/{level}" in template
+
+
+# Відбитки версій, які вже прогнали наживо. Тест упав — значить, правили прогнану версію:
+# поверни її й внеси зміну в нову. Видалити версію можна — тоді прибери й рядок звідси.
+RELEASED_PROMPTS = {
+    "v1": "844f88264d550c4548078b5567bb290c2c0d085238d276719a32eacf2adcd76f",
+    "v2": "63a775f5626ad260dbcf1ff7398c5b543973df3b459603c9473bd7f184f92799",
+}
+
+
+@pytest.mark.parametrize("version", sorted(RELEASED_PROMPTS))
+def test_released_prompt_is_frozen(version):
+    text = prompts.SYSTEM_PROMPTS[version]
+    assert hashlib.sha256(text.encode("utf-8")).hexdigest() == RELEASED_PROMPTS[version]
+
+
+def test_new_default_is_not_released_yet():
+    # Нова версія стає за замовчуванням до живого прогону; після нього її відбиток іде вгору.
+    assert prompts.DEFAULT_PROMPT_VERSION not in RELEASED_PROMPTS
+
+
+def test_v3_keeps_detail_from_code():
+    template = prompts.SYSTEM_PROMPTS["v3"]
+    assert "{detail}" in template
+    assert "Початок розмови" not in template
+    for level in prompts.DETAIL_LEVELS:
+        assert f"/{level}" in template
+
+
+def test_v3_ties_number_style_to_level():
+    template = prompts.SYSTEM_PROMPTS["v3"]
+    # Промпт називає рівень першим словом його опису: саме це слово модель бачить у «Поточний рівень».
+    short_word = prompts.DETAIL_LEVELS["short"].split()[0]
+    detailed_word = prompts.DETAIL_LEVELS["detailed"].split()[0]
+    assert f"{short_word} — short" in template
+    assert f"{detailed_word} — full" in template
+    # Правило «таблиця — full» з v2 прибране: стиль більше не залежить від місця числа.
+    assert "у таблиці — full" not in template
 
 
 @pytest.mark.parametrize("level", sorted(prompts.DETAIL_LEVELS))
