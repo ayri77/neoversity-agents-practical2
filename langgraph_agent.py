@@ -15,12 +15,13 @@ import os
 import sys
 from functools import partial
 from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, tool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -28,6 +29,7 @@ from langgraph.prebuilt import ToolNode
 from mcp.client.stdio import get_default_environment
 
 import config
+import local_tools
 import prompts
 
 # Абсолютний шлях від цього файлу: агента можуть запустити з будь-якої теки.
@@ -69,6 +71,30 @@ async def get_sales_tools() -> list[BaseTool]:
     )
     return await client.get_tools()
 
+
+# ============================ Локальні інструменти ============================
+# Сама логіка — у local_tools, без LangChain: її ж перевикористає CrewAI-версія.
+# Тут лише обгортка, з якої @tool будує те, що бачить модель: назву, опис (докстринг) і схему (типи).
+
+
+# Literal, а не str: перелік стилів потрапляє в схему, і модель бачить його ще до виклику.
+# Хибний стиль pydantic відхиляє до виклику функції, і помилка повертається моделі як відповідь
+# інструмента. Із str хибний стиль дійшов би до ValueError усередині функції, а ToolNode такі
+# винятки не ловить: впав би весь граф.
+@tool("format_numbers")
+def format_numbers(values: list[float], style: Literal["full", "short", "percent"] = "full") -> list[str]:
+    """Оформити числа для відповіді користувачу.
+
+    Повертає рядки в тому ж порядку, що й values. Стилі:
+    full (за замовчуванням) — ціле з розділювачем тисяч: 3258.5 → «3 259»;
+    short — з одиницею тис., млн чи млрд: 3258.5 → «3,3 тис.»;
+    percent — частка від 0 до 1 у відсотках: 0.7215 → «72,2 %».
+    """
+    return local_tools.format_numbers(values, style)
+
+
+# Інструменти, що працюють у процесі агента, без сервера. main додає їх до інструментів MCP.
+LOCAL_TOOLS = [format_numbers]
 
 # ============================== Вузли графа ==============================
 
@@ -168,7 +194,7 @@ async def main() -> None:
     # Налаштування — один раз до циклу: get_sales_tools запускає сервер, граф збирається не щоходу.
     # temperature=0: те саме питання має давати той самий розрахунок.
     model = ChatOpenAI(model=model_name, temperature=0)
-    graph = build_agent(model, await get_sales_tools(), prompts.SYSTEM_PROMPTS[version])
+    graph = build_agent(model, await get_sales_tools() + LOCAL_TOOLS, prompts.SYSTEM_PROMPTS[version])
 
     mode = prompts.DEFAULT_DETAIL
     print(greeting(version, mode))

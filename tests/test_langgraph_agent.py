@@ -446,3 +446,64 @@ def test_handle_command_keeps_level_on_unknown_command():
     assert "/звіт" in message
     for level in prompts.DETAIL_LEVELS:
         assert f"/{level}" in message
+
+
+# --- Крок 2.5г: локальний інструмент format_numbers ---------------------------------------------
+# Дані дають інструменти MCP, а оформлює числа локальний інструмент: модель лише переносить його рядки.
+# Обгортка — у langgraph_agent (LOCAL_TOOLS), логіка — у local_tools без LangChain.
+# Ці тести, крім тесту main, сервер не запускають: локальному інструменту він не потрібен.
+
+
+@pytest.fixture
+def local():
+    """Локальні інструменти за іменем. Фікстура, а не константа: поки LOCAL_TOOLS немає, падають лише ці тести."""
+    return {tool.name: tool for tool in langgraph_agent.LOCAL_TOOLS}
+
+
+def test_format_numbers_is_the_local_tool(local):
+    assert set(local) == {"format_numbers"}
+
+
+def test_format_numbers_schema_lists_styles(local):
+    # Стилі — перелік у схемі: модель бачить допустимі значення ще до виклику.
+    args = local["format_numbers"].args
+    assert args["values"]["type"] == "array"
+    assert set(args["style"]["enum"]) == {"full", "short", "percent"}
+
+
+async def test_model_formats_numbers_through_graph(local):
+    model = scripted(
+        call("format_numbers", {"values": [55358959.5, 18828426.5], "style": "short"}),
+        AIMessage("Виручка 55,4 млн."),
+    )
+    messages = await run(model, local, "Яка виручка?")
+    result = next(m for m in messages if isinstance(m, ToolMessage))
+    assert result.status == "success"
+    assert "55,4 млн" in result.content and "18,8 млн" in result.content
+
+
+async def test_unknown_style_goes_back_to_model(local):
+    # Помилковий стиль відсікає перевірка аргументів: помилка повертається моделі, граф не падає.
+    model = scripted(
+        call("format_numbers", {"values": [1], "style": "money"}),
+        AIMessage("Виправлю стиль."),
+    )
+    messages = await run(model, local, "Яка виручка?")
+    result = next(m for m in messages if isinstance(m, ToolMessage))
+    assert result.status == "error"
+    assert messages[-1].content == "Виправлю стиль."
+
+
+def test_prompt_tells_model_to_format_with_tool(local):
+    template = prompts.SYSTEM_PROMPTS[prompts.DEFAULT_PROMPT_VERSION]
+    assert "format_numbers" in template
+    # Кожен стиль зі схеми названо в промпті; (?<!/) — щоб «short» не зарахувала команда /short.
+    for style in local["format_numbers"].args["style"]["enum"]:
+        assert re.search(rf"(?<!/)\b{style}\b", template), style
+
+
+async def test_main_gives_model_server_and_local_tools(console, local):
+    model = scripted()
+    console(model, "exit")
+    await langgraph_agent.main()
+    assert set(model.bound_tools) == TOOL_NAMES | set(local)
