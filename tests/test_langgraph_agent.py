@@ -262,6 +262,7 @@ def test_v2_takes_detail_from_code_and_does_not_ask():
 RELEASED_PROMPTS = {
     "v1": "844f88264d550c4548078b5567bb290c2c0d085238d276719a32eacf2adcd76f",
     "v2": "63a775f5626ad260dbcf1ff7398c5b543973df3b459603c9473bd7f184f92799",
+    "v3": "8d92695492d5f4fbc7c3db8031dfcf2d6091b0fef13a0d7f7387240590aee121",
 }
 
 
@@ -271,13 +272,9 @@ def test_released_prompt_is_frozen(version):
     assert hashlib.sha256(text.encode("utf-8")).hexdigest() == RELEASED_PROMPTS[version]
 
 
-def test_new_default_is_not_released_yet():
-    # Нова версія стає за замовчуванням до живого прогону; після нього її відбиток іде вгору.
-    assert prompts.DEFAULT_PROMPT_VERSION not in RELEASED_PROMPTS
-
-
-def test_v3_keeps_detail_from_code():
-    template = prompts.SYSTEM_PROMPTS["v3"]
+@pytest.mark.parametrize("version", ["v3", "v4"])
+def test_prompt_keeps_detail_from_code(version):
+    template = prompts.SYSTEM_PROMPTS[version]
     assert "{detail}" in template
     assert "Початок розмови" not in template
     for level in prompts.DETAIL_LEVELS:
@@ -487,9 +484,11 @@ def test_handle_command_keeps_level_on_unknown_command():
         assert f"/{level}" in message
 
 
-# --- Крок 2.5г: локальний інструмент format_numbers ---------------------------------------------
+# --- Кроки 2.5г і 2.5е: локальний інструмент format_numbers ---------------------------------------
 # Дані дають інструменти MCP, а оформлює числа локальний інструмент: модель лише переносить його рядки.
 # Обгортка — у langgraph_agent (LOCAL_TOOLS), логіка — у local_tools без LangChain.
+# Модель обирає лише вид числа (сума чи частка); точність за рівнем деталізації бере код зі стану графа:
+# двічі наживо модель правило «рівень → стиль» не виконала.
 # Ці тести, крім тесту main, сервер не запускають: локальному інструменту він не потрібен.
 
 
@@ -499,46 +498,71 @@ def local():
     return {tool.name: tool for tool in langgraph_agent.LOCAL_TOOLS}
 
 
+def model_args(tool) -> dict:
+    """Аргументи, які бачить модель: схема, що йде в bind_tools, а не повний підпис функції."""
+    return tool.tool_call_schema.model_json_schema()["properties"]
+
+
 def test_format_numbers_is_the_local_tool(local):
     assert set(local) == {"format_numbers"}
 
 
-def test_format_numbers_schema_lists_styles(local):
-    # Стилі — перелік у схемі: модель бачить допустимі значення ще до виклику.
-    args = local["format_numbers"].args
+def test_model_chooses_only_kind_of_number(local):
+    args = model_args(local["format_numbers"])
+    # Рівень деталізації модель не бачить і не передає: його підставляє ToolNode зі стану.
+    assert set(args) == {"values", "kind"}
     assert args["values"]["type"] == "array"
-    assert set(args["style"]["enum"]) == {"full", "short", "percent"}
+    assert set(args["kind"]["enum"]) == {"amount", "share"}
 
 
-async def test_model_formats_numbers_through_graph(local):
+@pytest.mark.parametrize(
+    ("detail", "kind", "value", "expected"),
+    [
+        ("short", "amount", 55358959.5, "55,4 млн"),
+        ("detailed", "amount", 55358959.5, "55 358 960"),
+        ("short", "share", 0.0334, "3,3 %"),
+        ("detailed", "share", 0.0334, "3,3 %"),
+    ],
+)
+async def test_detail_level_from_state_sets_precision(local, detail, kind, value, expected):
     model = scripted(
-        call("format_numbers", {"values": [55358959.5, 18828426.5], "style": "short"}),
-        AIMessage("Виручка 55,4 млн."),
+        call("format_numbers", {"values": [value], "kind": kind}),
+        AIMessage("готово"),
     )
-    messages = await run(model, local, "Яка виручка?")
+    messages = await run(model, local, "Яка виручка?", detail=detail)
     result = next(m for m in messages if isinstance(m, ToolMessage))
     assert result.status == "success"
-    assert "55,4 млн" in result.content and "18,8 млн" in result.content
+    assert json.loads(result.content) == [expected]
 
 
-async def test_unknown_style_goes_back_to_model(local):
-    # Помилковий стиль відсікає перевірка аргументів: помилка повертається моделі, граф не падає.
+async def test_one_call_formats_all_values_in_order(local):
     model = scripted(
-        call("format_numbers", {"values": [1], "style": "money"}),
-        AIMessage("Виправлю стиль."),
+        call("format_numbers", {"values": [55358959.5, 18828426.5], "kind": "amount"}),
+        AIMessage("готово"),
     )
+    messages = await run(model, local, "Виручка по регіонах", detail="short")
+    result = next(m for m in messages if isinstance(m, ToolMessage))
+    assert json.loads(result.content) == ["55,4 млн", "18,8 млн"]
+
+
+@pytest.mark.parametrize("args", [{"values": [1], "kind": "money"}, {"values": [1]}])
+async def test_bad_kind_goes_back_to_model(local, args):
+    # Невідомий або пропущений вид відсікає перевірка аргументів: помилка йде моделі, граф не падає.
+    model = scripted(call("format_numbers", args), AIMessage("Виправлю вид."))
     messages = await run(model, local, "Яка виручка?")
     result = next(m for m in messages if isinstance(m, ToolMessage))
     assert result.status == "error"
-    assert messages[-1].content == "Виправлю стиль."
+    assert messages[-1].content == "Виправлю вид."
 
 
-def test_prompt_tells_model_to_format_with_tool(local):
+def test_prompt_names_kinds_not_styles(local):
     template = prompts.SYSTEM_PROMPTS[prompts.DEFAULT_PROMPT_VERSION]
     assert "format_numbers" in template
-    # Кожен стиль зі схеми названо в промпті; (?<!/) — щоб «short» не зарахувала команда /short.
-    for style in local["format_numbers"].args["style"]["enum"]:
-        assert re.search(rf"(?<!/)\b{style}\b", template), style
+    for kind in model_args(local["format_numbers"])["kind"]["enum"]:
+        assert f"kind={kind}" in template, kind
+    # Стиль модель більше не обирає, тож і не бачить: (?<!/) — щоб не зарахувати команду /short.
+    for style in ("short", "full", "percent"):
+        assert re.search(rf"(?<!/)\b{style}\b", template) is None, style
 
 
 async def test_main_gives_model_server_and_local_tools(console, local):

@@ -15,7 +15,7 @@ import os
 import sys
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from dotenv import load_dotenv
 from langchain_core.language_models import BaseChatModel
@@ -25,7 +25,7 @@ from langchain_core.tools import BaseTool, tool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt import InjectedState, ToolNode
 from mcp.client.stdio import get_default_environment
 
 import config
@@ -77,19 +77,27 @@ async def get_sales_tools() -> list[BaseTool]:
 # Тут лише обгортка, з якої @tool будує те, що бачить модель: назву, опис (докстринг) і схему (типи).
 
 
-# Literal, а не str: перелік стилів потрапляє в схему, і модель бачить його ще до виклику.
-# Хибний стиль pydantic відхиляє до виклику функції, і помилка повертається моделі як відповідь
-# інструмента. Із str хибний стиль дійшов би до ValueError усередині функції, а ToolNode такі
+# Модель обирає лише вид числа, а точність — код за рівнем деталізації: двічі наживо модель
+# правило «рівень → стиль» з промпта не виконала. detail підставляє ToolNode зі стану графа
+# (InjectedState), тож у схему для моделі цей параметр не потрапляє.
+# Literal, а не str: перелік видів потрапляє в схему, і модель бачить його ще до виклику.
+# Хибний вид pydantic відхиляє до виклику функції, і помилка повертається моделі як відповідь
+# інструмента. Із str хибне значення дійшло б до винятку всередині функції, а ToolNode такі
 # винятки не ловить: впав би весь граф.
 @tool("format_numbers")
-def format_numbers(values: list[float], style: Literal["full", "short", "percent"] = "full") -> list[str]:
+def format_numbers(
+    values: list[float],
+    kind: Literal["amount", "share"],
+    detail: Annotated[str, InjectedState("detail")],
+) -> list[str]:
     """Оформити числа для відповіді користувачу.
 
-    Повертає рядки в тому ж порядку, що й values. Стилі:
-    full (за замовчуванням) — ціле з розділювачем тисяч: 3258.5 → «3 259»;
-    short — з одиницею тис., млн чи млрд: 3258.5 → «3,3 тис.»;
-    percent — частка від 0 до 1 у відсотках: 0.7215 → «72,2 %».
+    Повертає рядки в тому ж порядку, що й values. Точність обирає сам інструмент. Види:
+    amount — суми й кількості: виручка, середній чек, кількість замовлень (55358959.5);
+    share — частки від 0 до 1, зокрема частка повернень (0.0334 → «3,3 %»).
     """
+    # Частка — завжди відсотки; суму на рівні «детально» показуємо цілою, на «коротко» — з одиницею.
+    style = "percent" if kind == "share" else "full" if detail == "detailed" else "short"
     return local_tools.format_numbers(values, style)
 
 
