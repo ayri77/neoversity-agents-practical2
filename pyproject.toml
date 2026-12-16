@@ -28,6 +28,8 @@ asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 120
+# Текст завдання в docs — дослівний, його код-підказки не форматуємо
+extend-exclude = ["docs"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["mcp_server", "envelope", "langgraph_agent", "config", "prompts", "local_tools"]
+known-first-party = ["mcp_server", "envelope", "langgraph_agent", "config", "prompts", "local_tools", "permissions"]
