@@ -370,3 +370,79 @@ async def test_unknown_prompt_version_stops_before_dialogue(console, monkeypatch
     console(scripted(AIMessage("не має дійти")))
     with pytest.raises(SystemExit, match="SYSTEM_PROMPT_VERSION"):
         await langgraph_agent.main()
+
+
+# --- Крок 2.5б: привітання й команди ---
+#
+# Контракт: до першого питання main друкує привітання (версія промпта, поточний рівень з описом,
+# команди, вихід) — без виклику моделі. Рядок, що починається з "/", — команда: її обробляє код,
+# моделі й в історію вона не йде. /short, /detailed (регістр не важливий) перемикають рівень
+# і друкують підтвердження з назвою рівня; невідома команда друкує себе й список команд.
+
+
+async def test_greeting_before_first_question_without_model(console, capsys):
+    model = scripted(AIMessage("не має дійти"))
+    console(model, "")
+    await langgraph_agent.main()
+    printed = capsys.readouterr().out
+    assert model.seen == []  # привітання друкує код, не модель: без токенів і завжди однакове
+    assert prompts.DEFAULT_PROMPT_VERSION in printed
+    assert prompts.DETAIL_LEVELS[prompts.DEFAULT_DETAIL] in printed
+    for level in prompts.DETAIL_LEVELS:
+        assert f"/{level}" in printed
+    assert "exit" in printed
+
+
+async def test_command_switches_level_and_is_not_sent_to_model(console):
+    model = scripted(AIMessage("ок"))
+    console(model, "/DETAILED", "Яка виручка?", "")
+    await langgraph_agent.main()
+    assert len(model.seen) == 1
+    system, *history = model.seen[0]
+    assert prompts.DETAIL_LEVELS["detailed"] in system.content
+    assert [m.content for m in history] == ["Яка виручка?"]  # команда в історію не потрапила
+
+
+async def test_level_can_be_switched_back(console):
+    model = scripted(AIMessage("перша"), AIMessage("друга"))
+    console(model, "/detailed", "Питання 1", "/short", "Питання 2", "")
+    await langgraph_agent.main()
+    assert prompts.DETAIL_LEVELS["detailed"] in model.seen[0][0].content
+    assert prompts.DETAIL_LEVELS["short"] in model.seen[1][0].content
+
+
+async def test_unknown_command_lists_commands_and_skips_model(console, capsys):
+    model = scripted(AIMessage("не має дійти"))
+    console(model, "/звіт", "")
+    await langgraph_agent.main()
+    assert model.seen == []
+    printed = capsys.readouterr().out
+    assert "/звіт" in printed  # користувач бачить, яку команду не впізнано
+    assert printed.count("/detailed") >= 2  # список команд — у привітанні й ще раз після невідомої
+
+
+# Хелпери повертають текст, а не друкують: їх можна перевірити напряму, а UI покаже той самий текст.
+
+
+def test_greeting_names_version_level_commands_and_exit():
+    text = langgraph_agent.greeting("v1", "detailed")
+    assert "v1" in text
+    assert prompts.DETAIL_LEVELS["detailed"] in text
+    for level in prompts.DETAIL_LEVELS:
+        assert f"/{level}" in text
+    assert "exit" in text
+
+
+@pytest.mark.parametrize("command", ["/detailed", "/DETAILED", "/Detailed"])
+def test_handle_command_switches_level(command):
+    mode, message = langgraph_agent.handle_command(command, "short")
+    assert mode == "detailed"
+    assert "detailed" in message  # підтвердження називає новий рівень
+
+
+def test_handle_command_keeps_level_on_unknown_command():
+    mode, message = langgraph_agent.handle_command("/звіт", "detailed")
+    assert mode == "detailed"
+    assert "/звіт" in message
+    for level in prompts.DETAIL_LEVELS:
+        assert f"/{level}" in message
