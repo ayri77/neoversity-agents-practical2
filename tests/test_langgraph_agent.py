@@ -22,7 +22,9 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from pydantic import Field
 
+import config
 import langgraph_agent
+import prompts
 
 TOOL_NAMES = {"load_sales_data", "calculate_kpis", "detect_sales_anomalies", "export_dashboard"}
 
@@ -112,7 +114,7 @@ async def test_server_starts_from_any_directory(monkeypatch, tmp_path):
 # Контракт: build_agent(model, tools) повертає скомпільований граф LangGraph із циклом ReAct:
 # модель → (є виклики інструментів?) → інструменти → знову модель → ... → відповідь без викликів = кінець.
 # Модель передається ззовні, а не створюється всередині: тест дає сценарну модель, живий запуск — ChatOpenAI.
-# Системний промпт (SYSTEM_PROMPT) іде моделі першим повідомленням на кожному кроці, але в історію не пишеться.
+# Системний промпт (шаблон із prompts) іде моделі першим повідомленням на кожному кроці, але в історію не пишеться.
 
 
 class ScriptedModel(GenericFakeChatModel):
@@ -148,9 +150,13 @@ def call(name: str, args: dict, call_id: str = "call_1") -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
 
 
-async def run(model, tools, question: str) -> list:
-    agent = langgraph_agent.build_agent(model, list(tools.values()))
-    result = await agent.ainvoke({"messages": [HumanMessage(question)]})
+# Шаблон для тестів графа: найновіша версія промпта. Яку версію бере main, перевіряють тести кроку 2.4.
+TEMPLATE = prompts.SYSTEM_PROMPTS[prompts.DEFAULT_PROMPT_VERSION]
+
+
+async def run(model, tools, question: str, detail: str = prompts.DEFAULT_DETAIL) -> list:
+    agent = langgraph_agent.build_agent(model, list(tools.values()), TEMPLATE)
+    result = await agent.ainvoke({"messages": [HumanMessage(question)], "detail": detail})
     return result["messages"]
 
 
@@ -196,7 +202,7 @@ async def test_tool_error_returns_to_model_not_crash(tools):
 
 
 async def test_system_prompt_first_on_every_step_but_not_in_history(tools, monkeypatch):
-    monkeypatch.setattr(langgraph_agent, "today", lambda: date(2026, 12, 15))
+    monkeypatch.setattr(config, "today", lambda: date(2026, 12, 15))
     model = scripted(
         call("calculate_kpis", {"period": "2026-q1", "metric": "orders", "group_by": "none"}),
         AIMessage("готово"),
@@ -205,34 +211,70 @@ async def test_system_prompt_first_on_every_step_but_not_in_history(tools, monke
     assert len(model.seen) == 2
     for seen in model.seen:
         assert isinstance(seen[0], SystemMessage)
-        assert seen[0].content == langgraph_agent.SYSTEM_PROMPT.format(today="2026-12-15")
+        expected = TEMPLATE.format(today="2026-12-15", detail=prompts.DETAIL_LEVELS[prompts.DEFAULT_DETAIL])
+        assert seen[0].content == expected
     assert not any(isinstance(m, SystemMessage) for m in messages)
 
 
 def test_build_agent_without_tools_fails_early():
     # Без інструментів граф зібрався б, а помилка проявилася б лише в розмові — ловимо одразу.
     with pytest.raises(ValueError):
-        langgraph_agent.build_agent(scripted(AIMessage("ок")), [])
+        langgraph_agent.build_agent(scripted(AIMessage("ок")), [], TEMPLATE)
 
 
-# --- Крок 2.3: системний промпт ---
+# --- Крок 2.3: системні промпти (модуль prompts, версії) ---
+
+VERSIONS = sorted(prompts.SYSTEM_PROMPTS)
 
 
-def test_prompt_names_the_calculation_separator():
+@pytest.mark.parametrize("version", VERSIONS)
+def test_prompt_names_the_calculation_separator(version):
     # Інтерфейс шукає блок розрахунку за цим рядком: змінив константу — промпт має змінитися теж.
-    assert f"рядок {langgraph_agent.CALCULATION_SEPARATOR}." in langgraph_agent.SYSTEM_PROMPT
+    assert f"рядок {prompts.CALCULATION_SEPARATOR}." in prompts.SYSTEM_PROMPTS[version]
 
 
-def test_prompt_has_no_hardcoded_years():
+@pytest.mark.parametrize("version", VERSIONS)
+def test_prompt_has_no_hardcoded_years(version):
     # Дата приходить у {today}, період даних — від сервера; рік у тексті застарів би.
-    assert "{today}" in langgraph_agent.SYSTEM_PROMPT
-    assert re.search(r"\b20\d\d\b", langgraph_agent.SYSTEM_PROMPT) is None
+    template = prompts.SYSTEM_PROMPTS[version]
+    assert "{today}" in template
+    assert re.search(r"\b20\d\d\b", template) is None
+
+
+def test_default_prompt_version_exists():
+    assert prompts.DEFAULT_PROMPT_VERSION in prompts.SYSTEM_PROMPTS
+    assert prompts.DEFAULT_DETAIL in prompts.DETAIL_LEVELS
+
+
+def test_v2_takes_detail_from_code_and_does_not_ask():
+    template = prompts.SYSTEM_PROMPTS["v2"]
+    assert "{detail}" in template
+    # Про рівень питав v1 — і питав на кожному ході. У v2 рівень задає код.
+    assert "Початок розмови" not in template
+    # Команди, які промпт підказує користувачу, — ті самі, що обробляє код.
+    for level in prompts.DETAIL_LEVELS:
+        assert f"/{level}" in template
+
+
+@pytest.mark.parametrize("level", sorted(prompts.DETAIL_LEVELS))
+async def test_detail_level_reaches_the_model(tools, level):
+    model = scripted(AIMessage("ок"))
+    await run(model, tools, "Яка виручка?", detail=level)
+    assert f"Поточний рівень: {prompts.DETAIL_LEVELS[level]}" in model.seen[0][0].content
+
+
+def test_prompt_version_comes_from_env_at_call_time(monkeypatch):
+    # Під час виклику, а не імпорту: main спершу читає .env, а config уже імпортовано.
+    monkeypatch.delenv("SYSTEM_PROMPT_VERSION", raising=False)
+    assert config.system_prompt_version() == prompts.DEFAULT_PROMPT_VERSION
+    monkeypatch.setenv("SYSTEM_PROMPT_VERSION", "v1")
+    assert config.system_prompt_version() == "v1"
 
 
 async def test_date_is_taken_on_every_model_call(tools, monkeypatch):
     # Не під час імпорту: процес агента може жити довше за добу, і дата застаріла б.
     days = iter([date(2026, 12, 15), date(2026, 12, 16)])
-    monkeypatch.setattr(langgraph_agent, "today", lambda: next(days))
+    monkeypatch.setattr(config, "today", lambda: next(days))
     model = scripted(
         call("calculate_kpis", {"period": "2026-q1", "metric": "orders", "group_by": "none"}),
         AIMessage("готово"),
@@ -254,6 +296,7 @@ def console(monkeypatch):
     """Підмінити .env, модель і консоль; повертає функцію, що задає репліки користувача."""
     monkeypatch.setattr(langgraph_agent, "load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    monkeypatch.delenv("SYSTEM_PROMPT_VERSION", raising=False)  # версія з оточення розробника тестам не потрібна
 
     created = []  # скільки разів створено модель: налаштування — один раз, а не на кожному ході
 
@@ -301,4 +344,29 @@ async def test_missing_model_name_stops_with_clear_message(console, monkeypatch,
     console(scripted(AIMessage("не має дійти")))
     # Без перевірки ChatOpenAI тихо взяв би власну модель за замовчуванням — не ту, що в .env.
     with pytest.raises(SystemExit, match="OPENAI_MODEL"):
+        await langgraph_agent.main()
+
+
+async def test_main_uses_default_version_and_detail(console):
+    model = scripted(AIMessage("ок"))
+    console(model, "Яка виручка?", "")
+    await langgraph_agent.main()
+    system = model.seen[0][0].content
+    assert "Рівень деталізації" in system  # розділ є лише у v2 — найновішій версії
+    assert prompts.DETAIL_LEVELS[prompts.DEFAULT_DETAIL] in system
+
+
+async def test_main_takes_prompt_version_from_settings(console, monkeypatch):
+    monkeypatch.setenv("SYSTEM_PROMPT_VERSION", "v1")
+    model = scripted(AIMessage("ок"))
+    console(model, "Яка виручка?", "")
+    await langgraph_agent.main()
+    assert "Початок розмови" in model.seen[0][0].content
+
+
+async def test_unknown_prompt_version_stops_before_dialogue(console, monkeypatch):
+    monkeypatch.setenv("SYSTEM_PROMPT_VERSION", "v9")
+    # Жодної репліки: помилку налаштування бачимо до першого питання.
+    console(scripted(AIMessage("не має дійти")))
+    with pytest.raises(SystemExit, match="SYSTEM_PROMPT_VERSION"):
         await langgraph_agent.main()
