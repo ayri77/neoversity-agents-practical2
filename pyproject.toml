@@ -32,4 +32,4 @@ line-length = 120
 extend-exclude = ["docs"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["mcp_server", "envelope", "langgraph_agent", "config", "prompts", "local_tools", "permissions"]
+known-first-party = ["mcp_server", "envelope", "langgraph_agent", "config", "prompts", "local_tools", "permissions", "langgraph_mas"]
