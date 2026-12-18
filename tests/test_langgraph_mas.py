@@ -19,11 +19,14 @@ workers не збігаються з AGENTS (бракує чи зайвий) —
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
 
 import langgraph_mas
+import permissions
 import prompts
 from langgraph_mas import Route
 
@@ -317,3 +320,114 @@ async def test_workers_in_graph_do_not_see_each_other():
         "AIMessage",
     ]
     assert [m.name for m in result["messages"][1:3]] == ["data_loader", "sales_analyst"]
+
+
+# Ходячий скелет (крок 3.3): усе зібрано разом, заглушки — найпростіші.
+#
+# make_decide(model) — заглушка: остання репліка — питання користувача → Route(sales_analyst,
+#   task=текст питання); інакше FINISH. Модель не викликається.
+# make_respond(model) — заглушка: AIMessage з текстом останньої репліки, без імені.
+# agent_prompt(name) — заглушка: називає агента й лишає {today} для вузла моделі кроку 2.
+# build_system(model, tools) — build_agent(model, tools_for(name, tools), agent_prompt(name)) для
+#   кожного агента, make_worker, make_decide, make_respond, build_mas.
+# main() — консольний діалог, як на кроці 2: друкує, які агенти працювали, і відповідь.
+
+ALL_TOOLS = sorted(set().union(*permissions.TOOL_PERMISSIONS.values()))
+
+
+def stub_tools():
+    return [SimpleNamespace(name=name) for name in ALL_TOOLS]
+
+
+async def test_skeleton_decide_sends_question_to_analyst():
+    decide = langgraph_mas.make_decide(model=None)
+    route = await decide({"messages": [HumanMessage("Яка виручка за Q1 2026?")]})
+    assert route == Route(next="sales_analyst", task="Яка виручка за Q1 2026?")
+
+
+async def test_skeleton_decide_finishes_after_agent_reply():
+    decide = langgraph_mas.make_decide(model=None)
+    state = {"messages": [HumanMessage("Q"), AIMessage("55358959.5", name="sales_analyst")]}
+    assert (await decide(state)).next == "FINISH"
+
+
+async def test_skeleton_respond_repeats_last_reply():
+    respond = langgraph_mas.make_respond(model=None)
+    update = await respond({"messages": [HumanMessage("Q"), AIMessage("55358959.5", name="sales_analyst")]})
+    [reply] = update["messages"]
+    assert isinstance(reply, AIMessage)
+    assert reply.content == "55358959.5"
+    assert reply.name is None  # це вже голос системи, а не агента
+
+
+def test_agent_prompt_names_agent_and_keeps_today_for_model_node():
+    prompt = langgraph_mas.agent_prompt("anomaly_detector")
+    assert "anomaly_detector" in prompt
+    assert "2026-12-18" in prompt.format(today="2026-12-18", detail="коротко")
+
+
+@pytest.fixture
+def fake_agents(monkeypatch):
+    """Підміняє build_agent: записує, що отримав кожен агент, і повертає FakeAgent."""
+    built: dict = {}
+
+    def fake_build_agent(model, tools, system_prompt):
+        agent = FakeAgent(f"відповідь {len(built)}")
+        built[len(built)] = {"tools": [t.name for t in tools], "prompt": system_prompt, "agent": agent}
+        return agent
+
+    monkeypatch.setattr(langgraph_mas, "build_agent", fake_build_agent)
+    return built
+
+
+def test_build_system_gives_each_agent_only_its_tools(fake_agents):
+    langgraph_mas.build_system(model=None, tools=stub_tools())
+    assert len(fake_agents) == len(AGENTS)
+    for name, built in zip(AGENTS, fake_agents.values(), strict=True):
+        assert set(built["tools"]) == permissions.TOOL_PERMISSIONS[name]
+        assert name in built["prompt"]
+
+
+async def test_build_system_runs_question_through_analyst(fake_agents):
+    graph = langgraph_mas.build_system(model=None, tools=stub_tools())
+    result = await graph.ainvoke({"messages": [HumanMessage("Яка виручка?")], "detail": "short"})
+    analyst = fake_agents[AGENTS.index("sales_analyst")]["agent"]
+    others = [b["agent"] for i, b in fake_agents.items() if i != AGENTS.index("sales_analyst")]
+    assert len(analyst.inputs) == 1
+    assert all(agent.inputs == [] for agent in others)  # у скелеті працює лише аналітик
+    assert result["messages"][-1].content == analyst.answer
+
+
+@pytest.fixture
+def mas_console(monkeypatch, fake_agents):
+    """Консоль без мережі: .env не читаємо, модель і сервер MCP — заглушки, input — за сценарієм."""
+    monkeypatch.setattr(langgraph_mas, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(langgraph_mas, "ChatOpenAI", lambda **kwargs: None)
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
+
+    async def fake_sales_tools():
+        return [SimpleNamespace(name=name) for name in ALL_TOOLS if name != "format_numbers"]
+
+    monkeypatch.setattr(langgraph_mas, "get_sales_tools", fake_sales_tools)
+
+    def type_lines(*lines):
+        answers = iter(lines)
+        monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+
+    return type_lines
+
+
+async def test_main_prints_who_worked_and_the_answer(mas_console, fake_agents, capsys):
+    mas_console("Яка виручка?", "exit")
+    await langgraph_mas.main()
+    printed = capsys.readouterr().out
+    analyst = fake_agents[AGENTS.index("sales_analyst")]["agent"]
+    assert "· sales_analyst" in printed
+    assert analyst.answer in printed
+
+
+async def test_main_without_model_name_stops_before_dialogue(mas_console, monkeypatch):
+    monkeypatch.delenv("OPENAI_MODEL")
+    mas_console()
+    with pytest.raises(SystemExit, match="OPENAI_MODEL"):
+        await langgraph_mas.main()

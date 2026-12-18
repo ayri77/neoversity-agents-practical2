@@ -12,21 +12,45 @@
 decide, workers і respond передаються ззовні. У тестах це заглушки, тож маршрутизацію
 видно без жодної моделі; на кроці 3.3 їх замінять модель-супервізор, підграфи build_agent
 і модель із format_numbers, а цей код не зміниться.
+
+Карта модуля (✅ готово, ⏳ заглушка — хто її наповнить):
+    AGENTS, FINISH, MAX_HOPS, Route, MasState   ✅ 3.2   константи й форма стану
+    supervisor(state, decide)                   ✅ 3.2   вузол «кого кликати далі»
+    make_worker(name, agent)                    ✅ 3.3а  підграф агента → вузол
+    build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
+    make_decide(model)                          ⏳ 3.3б  мозок супервізора (модель → Route)
+    make_respond(model)                         ⏳ 3.3б  фінальна відповідь користувачу
+    build_system(model, tools)                  ✅ 3.3   збирає все разом; ⏳ 3.3в — промпти агентів
+    main()                                      ✅ 3.3   чат у консолі, як на кроці 2
+
+Хто кого викликає:
+    main → build_system → build_agent ×4 → make_worker ×4 → make_decide, make_respond → build_mas
+
+Запуск діалогу: python langgraph_mas.py (потрібен .env з OPENAI_API_KEY і OPENAI_MODEL).
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
+import sys
 from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Literal
 
-from langchain_core.messages import AIMessage, HumanMessage
+from dotenv import load_dotenv
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import Runnable
+from langchain_core.tools import BaseTool
+from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel
 
 import prompts
+from langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
+from permissions import tools_for
 
 # Робочі агенти варіанта 6. Супервізор — не агент у цьому списку: він лише маршрутизує.
 AGENTS = ("data_loader", "sales_analyst", "anomaly_detector", "report_reviewer")
@@ -157,3 +181,109 @@ def build_mas(decide: Decide, workers: dict[str, Node], respond: Node):
     builder.add_edge("respond", END)
 
     return builder.compile()
+
+
+# ============================ Ходячий скелет (крок 3.3) ============================
+# Кожна функція нижче вже працює, тож main проходить увесь шлях від питання до відповіді.
+# Заглушки (⏳) мають найпростіше тіло; наступні кроки замінюють їх по одній, і після кожної
+# заміни система далі працює.
+
+
+def make_decide(model: BaseChatModel) -> Decide:
+    """Мозок супервізора: прочитати розмову й вирішити, кого кликати далі.
+
+    ⏳ ЗАГЛУШКА, наповнить крок 3.3б: model.with_structured_output(Route) і промпт супервізора.
+    Зараз модель не викликається: нове питання користувача — до sales_analyst, після його
+    відповіді — FINISH. Так у скелеті працює рівно один агент, і шлях видно від початку до кінця.
+    """
+
+    async def decide(state: MasState) -> Route:
+        # Остання репліка — питання користувача: ще ніхто не працював, кличемо аналітика.
+        last = state["messages"][-1]
+        if isinstance(last, HumanMessage):
+            return Route(next="sales_analyst", task=last.content)
+        return Route(next=FINISH)
+
+    return decide
+
+
+def make_respond(model: BaseChatModel) -> Node:
+    """Фінальна відповідь користувачу — єдине «вікно», через яке система говорить з людиною.
+
+    ⏳ ЗАГЛУШКА, наповнить крок 3.3б: модель з format_numbers і рівнем деталізації переказує
+    сирі числа агентів людською мовою. Зараз — без моделі: повторює репліку останнього агента.
+    """
+
+    async def respond(state: MasState) -> dict:
+        last = state["messages"][-1]
+        return {"messages": [AIMessage(last.content)]}
+
+    return respond
+
+
+def agent_prompt(name: str) -> str:
+    """Системний промпт робочого агента.
+
+    ⏳ ЗАГЛУШКА, наповнить крок 3.3в: окремі промпти агентів у prompts.py (роль, межі, формат
+    сирих чисел). {today} лишається в шаблоні: його підставляє вузол моделі з кроку 2
+    на кожному виклику. Тому f-рядок — лише перший шматок, з {name}.
+    """
+    return (
+        f"Ти — агент {name} системи аналізу продажів. Виконай доручення супервізора своїми "
+        "інструментами й поверни сирі числа з підписами, без округлення. Сьогодні {today}."
+    )
+
+
+def build_system(model: BaseChatModel, tools: list[BaseTool]) -> Runnable:
+    """Зібрати всю систему: чотири агенти зі своїми інструментами, супервізор і відповідь.
+
+    tools — загальний список (інструменти MCP плюс локальні); кожен агент отримує з нього лише
+    свої за таблицею дозволів (tools_for). Опис або промпти змінюються тут, build_mas — ні.
+    """
+    workers = {}
+    for name in AGENTS:
+        # Підграф кроку 2: модель + лише дозволені агенту інструменти + його промпт.
+        # Увага: report_reviewer отримує export_dashboard; ворота HITL перед ним додає крок 5.
+        # Доти заглушка make_decide до ревʼюера не кличе.
+        agent = build_agent(model, tools_for(name, tools), agent_prompt(name))
+        workers[name] = make_worker(name, agent)
+    return build_mas(make_decide(model), workers, make_respond(model))
+
+
+async def main() -> None:
+    """Діалог із мультиагентною системою в консолі: порожній рядок або exit — вихід."""
+    # Налаштування — як у main кроку 2: .env тут, а не під час імпорту; без OPENAI_MODEL зупиняємось.
+    load_dotenv()
+    model_name = os.getenv("OPENAI_MODEL")
+    if not model_name:
+        sys.exit("Не задано OPENAI_MODEL у .env (див. .env.example)")
+
+    model = ChatOpenAI(model=model_name, temperature=0)
+    graph = build_system(model, await get_sales_tools() + LOCAL_TOOLS)
+
+    mode = prompts.DEFAULT_DETAIL
+    # Версій промптів MAS ще немає (зʼявляться разом із промптом супервізора на кроці 3.3б).
+    print(greeting("MAS, заглушки кроку 3.3", mode))
+
+    history: list[BaseMessage] = []
+    while True:
+        question = (await asyncio.to_thread(input, "> ")).strip()
+        if question.startswith("/"):
+            mode, message = handle_command(question, mode)
+            print(message)
+            continue
+        if question in ("", "exit"):
+            break
+        history.append(HumanMessage(question))
+        # task і hops не передаємо: кожне питання починається з чистого лічильника передач.
+        result = await graph.ainvoke({"messages": history, "detail": mode})
+        # Хто працював над цим питанням: підписані репліки агентів після питання.
+        for message in result["messages"][len(history) :]:
+            if message.name in AGENTS:
+                print(f"  · {message.name}")
+        history = result["messages"]
+        print(history[-1].content)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
