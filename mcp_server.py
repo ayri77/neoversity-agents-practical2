@@ -2,6 +2,7 @@
 
 Кожен інструмент повертає JSON-конверт з envelope.py. Помилка в аргументах — конверт-помилка
 з підказкою, що допустимо, а не виняток: так модель може виправити виклик сама.
+Перевірки аргументів, яким не потрібна база, — у validation.py: ними ж користуються guardrails.
 """
 
 from __future__ import annotations
@@ -10,10 +11,8 @@ import csv
 import json
 import math
 import os
-import re
 import sqlite3
 import statistics
-from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
 
@@ -21,6 +20,15 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from envelope import error, ok
+from validation import (
+    ANOMALY_METRICS,
+    EXPORT_FORMATS,
+    GROUP_BY_NAMES,
+    METRIC_NAMES,
+    parse_choice,
+    parse_period,
+    parse_report_name,
+)
 
 # Скільки коментарів максимум віддає load_sales_data: токени моделі й обсяг даних за один виклик.
 MAX_COMMENTS = 30
@@ -34,7 +42,7 @@ COUNT_COMPLETED_ORDERS = "COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN o
 COUNT_RETURNED_ORDERS = "COUNT(DISTINCT CASE WHEN o.status = 'returned' THEN o.order_id ELSE NULL END)"
 COUNT_TOTAL_ORDERS = "COUNT(DISTINCT o.order_id)"
 
-# Метрики calculate_kpis: ключі — допустимі назви; definition — текст для моделі, щоб вона не
+# Метрики calculate_kpis: ключі — validation.METRIC_NAMES (збіг стереже тест); definition — текст для моделі, щоб вона не
 # перетлумачила число (джерело — docs/data.md); sql — агрегатна формула для SELECT.
 # Маржі й собівартості тут немає навмисно: це чутливі дані.
 # SQLite ділить ціле на ціле націло, тому в частці є "* 1.0"; ділення на нуль дає NULL, тобто None.
@@ -62,7 +70,7 @@ METRICS = {
     },
 }
 
-# Розрізи calculate_kpis: ключі — допустимі значення group_by, значення — SQL-вираз групи.
+# Розрізи calculate_kpis: ключі — validation.GROUP_BY_NAMES (збіг стереже тест), значення — SQL-вираз групи.
 # Ім'я колонки не передати через "?", тож вираз іде в f-рядок, — але лише з цього словника,
 # ніколи з аргументу моделі. "none" — одна група 'all' на весь період.
 # Групування за покупцем немає навмисно: це персональні дані.
@@ -74,11 +82,6 @@ GROUP_EXPR = {
     "category": "p.category",
 }
 
-# Метрики, для яких узгоджено правило аномалій; підмножина METRICS (це стереже тест).
-# avg_check немає навмисно: правила для чека не узгоджували, і порожній список означав би
-# хибне "аномалій немає", а не чесне "так не вмію".
-ANOMALY_METRICS = ("revenue", "orders", "return_rate")
-
 # Місяць магазину аномальний, якщо він нижчий за 0.4× або вищий за 2.5× медіани всієї історії
 # магазину. Пороги широкі навмисно: ріст тренду й сезонність аномаліями не вважаються.
 STORE_LOW = 0.4
@@ -89,18 +92,9 @@ STORE_HIGH = 2.5
 PRODUCT_MIN_ORDERS = 20
 PRODUCT_RETURN_FACTOR = 3
 
-# Аргументи вже нормалізовані через .upper(), тому IGNORECASE не потрібен.
-QUARTER_PATTERN = re.compile(r"(\d{4})-Q([1-4])")
-MONTH_PATTERN = re.compile(r"(\d{4})-(0[1-9]|1[0-2])")
-PERIOD_FORMAT_HINT = "очікується YYYY-QN (наприклад, 2026-Q1) або YYYY-MM (наприклад, 2026-03)"
-
 # Правило Тьюкі (логіка з практичної №1): значення поза [Q1 − 1.5·IQR, Q3 + 1.5·IQR] — викид.
 IQR_K = 1.5
 
-# Назва звіту стає іменем файлу, тому дозволяємо лише безпечні символи (білий список).
-# Чорний список ("..", "/", "\\") завжди щось пропустить: "C:report" на Windows — шлях на диску C:.
-EXPORT_NAME_PATTERN = re.compile(r"[a-z0-9_-]{1,60}")
-EXPORT_FORMATS = ("csv", "json")
 
 # Схема файлу експорту: колонка → SQL-вираз, у порядку колонок файлу. Схема фіксована, а не на вибір
 # моделі: звіт у Power BI прив'язаний до назв колонок, а з бази виходить лише перелічене (жодних PII).
@@ -128,26 +122,6 @@ mcp = FastMCP("dashboard_assistant")
 # а не за іменем інструмента. Задаємо всі чотири явно: усталені значення песимістичні
 # (змінює, руйнує, відкритий світ). Це лише підказки: перевірки в коді інструментів лишаються.
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
-
-
-def _parse_period(period: str) -> tuple[str, list[str]]:
-    """Розібрати період у пару (нормалізована мітка, місяці у форматі YYYY-MM).
-
-    " 2026-q1 " -> ("2026-Q1", ["2026-01", "2026-02", "2026-03"]); "2025-11" -> ("2025-11", ["2025-11"]).
-    Інший формат — ValueError з підказкою формату.
-    """
-    label = period.strip().upper()
-
-    match = QUARTER_PATTERN.fullmatch(label)
-    if match:
-        year, quarter = match.group(1), int(match.group(2))
-        first_month = 3 * (quarter - 1) + 1
-        return label, [f"{year}-{month:02d}" for month in range(first_month, first_month + 3)]
-
-    if MONTH_PATTERN.fullmatch(label):
-        return label, [label]
-
-    raise ValueError(f"Непідтримуваний період {period!r}: {PERIOD_FORMAT_HINT}")
 
 
 def _db_path() -> Path:
@@ -217,19 +191,6 @@ def _month_filter(months: list[str]) -> tuple[str, list[str]]:
     return f"substr(o.order_date, 1, 7) IN ({month_marks})", months.copy()
 
 
-def _parse_choice(value: str, allowed: Iterable[str], what: str) -> str:
-    """Знайти значення в переліку без урахування регістру й пробілів і повернути його канонічне написання.
-
-    Невідоме значення — ValueError з переліком допустимих, щоб модель могла виправити виклик.
-    """
-    wanted = value.strip().casefold()
-    for name in allowed:
-        if name.casefold() == wanted:
-            return name
-
-    raise ValueError(f"Невідоме значення {what}: {value!r}. Допустимі: {', '.join(allowed)}")
-
-
 def _kpi_rows(conn: sqlite3.Connection, months: list[str], metric: str, group_expr: str) -> list[dict]:
     """Значення метрики за місяці, згруповані за group_expr: [{"group": ..., "value": ...}], упорядковано за group.
 
@@ -278,7 +239,7 @@ def load_sales_data(period: str, region: str) -> str:
     calculate_kpis. Даних профілю покупців немає. Інструмент лише читає дані.
     """
     try:
-        label, months = _parse_period(period)
+        label, months = parse_period(period)
         with closing(_connect()) as conn:
             _ensure_period_in_data(conn, label, months)
             region_name = _parse_region(conn, region)
@@ -375,9 +336,9 @@ def calculate_kpis(period: str, metric: str, group_by: str) -> str:
     """
     try:
         # Аргументи, для яких база не потрібна, перевіряємо до підключення.
-        label, months = _parse_period(period)
-        metric = _parse_choice(metric, METRICS, "метрики")
-        group_by = _parse_choice(group_by, GROUP_EXPR, "групування")
+        label, months = parse_period(period)
+        metric = parse_choice(metric, METRIC_NAMES, "метрики")
+        group_by = parse_choice(group_by, GROUP_BY_NAMES, "групування")
         definition = METRICS[metric]["definition"]
 
         with closing(_connect()) as conn:
@@ -518,8 +479,8 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
     """
     try:
         # Аргументи, для яких база не потрібна, перевіряємо до підключення.
-        label, months = _parse_period(period)
-        metric = _parse_choice(metric, ANOMALY_METRICS, "метрики")
+        label, months = parse_period(period)
+        metric = parse_choice(metric, ANOMALY_METRICS, "метрики")
 
         anomalies = []
         with closing(_connect()) as conn:
@@ -679,13 +640,9 @@ def export_dashboard(report_name: str, format: str, period: str) -> str:
     """
     try:
         # Аргументи, для яких база не потрібна, перевіряємо до підключення.
-        name = report_name.strip().lower()
-        if not EXPORT_NAME_PATTERN.fullmatch(name):
-            raise ValueError(
-                f"Неприпустима назва звіту: {report_name!r}. Дозволені лише a-z, 0-9, _ і -, до 60 символів"
-            )
-        fmt = _parse_choice(format, EXPORT_FORMATS, "формату")
-        label, months = _parse_period(period)
+        name = parse_report_name(report_name)
+        fmt = parse_choice(format, EXPORT_FORMATS, "формату")
+        label, months = parse_period(period)
 
         # Звіт, уже відкритий у Power BI, не можна мовчки замінити.
         path = _export_dir() / f"{name}.{fmt}"

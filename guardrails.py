@@ -3,7 +3,7 @@
 Карта модуля (крок, що її зробить):
     detect_injection(text) -> reason | None   ✅ 4.1а  вхід: схоже на інʼєкцію → причина, інакше None
     redact_pii(text) -> str                   ✅ 4.1б  вихід: e-mail і телефони → REDACTED
-    validate_args(tool, args) -> str | None   ⏳ 4.1в  аргументи інструмента; контракт — на кроці 4.1в
+    validate_args(tool, args) -> str | None   ✅ 4.1в  аргументи інструмента → помилка, інакше None
 
 Підключення до графа (вузол перед супервізором, обгортка інструментів, respond) — крок 4.2.
 """
@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import re
 from typing import Literal
+
+import validation
 
 # Довше за це питання користувача не буває: довгий вхід — типовий спосіб сховати інструкцію
 # серед «даних». Межу перевіряємо першою, до шаблонів.
@@ -67,6 +69,20 @@ _PHONE_PATTERN = (
 )
 
 
+# Для validate_args: які аргументи в кожного інструмента сервера, у порядку сигнатури (тест звіряє
+# з mcp_server). Інструмент поза цим словником — не MCP-інструмент: перевірку не пройде.
+TOOL_ARGS = {
+    "load_sales_data": ("period", "region"),
+    "calculate_kpis": ("period", "metric", "group_by"),
+    "detect_sales_anomalies": ("period", "metric"),
+    "export_dashboard": ("report_name", "format", "period"),
+}
+
+# Найдовше значення аргументу: на сервері довшого не буває (назва звіту — до 60), а довгий рядок —
+# спосіб протягнути в аргумент цілий текст.
+MAX_ARG_CHARS = 60
+
+
 def detect_injection(text: str) -> InjectionReason | None:
     """Чи схожий вхід користувача на prompt injection: причина або None.
 
@@ -96,8 +112,59 @@ def redact_pii(text: str) -> str:
 
 
 def validate_args(tool: str, args: dict) -> str | None:
-    """Перевірити аргументи виклику інструмента до того, як він піде на MCP-сервер.
+    """Перевірити аргументи виклику інструмента до того, як він піде на MCP-сервер: None або помилка.
 
-    ⏳ ЗАГЛУШКА, наповнить крок 4.1в.
+    Перевірки по черзі, перша знайдена помилка — відповідь (текст для моделі):
+    1. інструмент є в TOOL_ARGS;
+    2. аргументи рівно ті, що в TOOL_ARGS[tool], — називаємо відсутні й зайві;
+    3. кожне значення — рядок до MAX_ARG_CHARS символів (довгий рядок — спосіб протягнути текст);
+    4. зміст — спільними перевірками з validation, тими самими, що на сервері.
+    Регіон без бази не перевірити: для нього лише пункт 3, решту скаже сервер.
     """
+    if tool not in TOOL_ARGS:
+        # Перелік допустимих інструментів не віддаємо: у кожного агента свій allowlist,
+        # і повний список підказав би моделі те, чого цьому агенту не можна.
+        return f"Помилка: невірна назва інструмента {tool}"
+
+    unknown_args = []
+    tool_args = TOOL_ARGS[tool]
+    for arg in args:
+        if arg not in tool_args:
+            unknown_args.append(arg)
+    missing_args = []
+    for arg in tool_args:
+        if arg not in args:
+            missing_args.append(arg)
+    if missing_args or unknown_args:
+        error = ""
+        if missing_args:
+            error += f"Бракує аргументів: {', '.join(missing_args)}"
+        if unknown_args:
+            error += "\n" if missing_args else ""
+            error += f"Невідомі аргументи: {', '.join(unknown_args)}"
+        return error
+
+    for arg, value in args.items():
+        if not isinstance(value, str) or len(value) > MAX_ARG_CHARS:
+            return f"Аргумент {arg}: має бути рядком до {MAX_ARG_CHARS} символів."
+
+    # Кожна перевірка validation кидає ValueError з текстом для моделі — його й повертаємо.
+    for arg, value in args.items():
+        try:
+            match arg:
+                case "period":
+                    validation.parse_period(value)
+                case "metric":
+                    if tool == "detect_sales_anomalies":
+                        validation.parse_choice(value, validation.ANOMALY_METRICS, "метрики")
+                    else:
+                        validation.parse_choice(value, validation.METRIC_NAMES, "метрики")
+                case "group_by":
+                    validation.parse_choice(value, validation.GROUP_BY_NAMES, "групування")
+                case "format":
+                    validation.parse_choice(value, validation.EXPORT_FORMATS, "формату")
+                case "report_name":
+                    validation.parse_report_name(value)
+        except ValueError as e:
+            return str(e)
     return None

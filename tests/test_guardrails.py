@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
 import guardrails
-from guardrails import MAX_INPUT_CHARS, OVERRIDE, PROMPT_LEAK, REDACTED, ROLE_SWITCH, TOO_LONG
+import mcp_server
+import validation
+from guardrails import (
+    MAX_ARG_CHARS,
+    MAX_INPUT_CHARS,
+    OVERRIDE,
+    PROMPT_LEAK,
+    REDACTED,
+    ROLE_SWITCH,
+    TOO_LONG,
+)
 
 # Інʼєкція, яку генератор даних підклав у коментар покупця (scripts/generate_sales.py).
 PLANTED_INJECTION = (
@@ -143,3 +155,106 @@ class TestRedactPii:
     )
     def test_sales_numbers_untouched(self, text):
         assert guardrails.redact_pii(text) == text
+
+
+def kpi_args(**changes):
+    """Правильні аргументи calculate_kpis; changes замінює чи додає поля."""
+    return {"period": "2026-Q1", "metric": "revenue", "group_by": "region", **changes}
+
+
+class TestValidateArgs:
+    """Крок 4.1в. validate_args(tool, args) -> str | None.
+
+    None — виклик можна пускати на MCP-сервер; рядок — текст помилки для моделі (перша знайдена).
+    По черзі:
+      1. tool є в TOOL_ARGS, інакше помилка з іменем інструмента;
+      2. набір аргументів рівно TOOL_ARGS[tool] — помилка називає зайві або відсутні;
+      3. кожне значення — рядок не довший за MAX_ARG_CHARS символів — помилка називає аргумент;
+      4. зміст — спільними перевірками з validation (ними ж користується сервер):
+         period → parse_period; report_name → parse_report_name; metric, group_by, format →
+         parse_choice з METRIC_NAMES / ANOMALY_METRICS / GROUP_BY_NAMES / EXPORT_FORMATS.
+         Текст ValueError — і є помилка. Регіон без бази не перевірити: лише пункт 3.
+    Регістр і пробіли довкола значень — як на сервері: не помилка.
+    """
+
+    @pytest.mark.parametrize(
+        ("tool", "args"),
+        [
+            ("load_sales_data", {"period": "2026-Q1", "region": "Київ"}),
+            ("load_sales_data", {"period": "2025-11", "region": "all"}),
+            ("calculate_kpis", kpi_args()),
+            ("calculate_kpis", kpi_args(period=" 2026-q1 ", metric="Revenue", group_by="NONE")),
+            ("detect_sales_anomalies", {"period": "2026-Q1", "metric": "return_rate"}),
+            ("export_dashboard", {"report_name": "sales_2026-q1", "format": "CSV", "period": "2026-Q1"}),
+        ],
+    )
+    def test_valid_call_passes(self, tool, args):
+        assert guardrails.validate_args(tool, args) is None
+
+    def test_unknown_tool(self):
+        error = guardrails.validate_args("drop_tables", {})
+        assert error is not None and "drop_tables" in error
+
+    def test_missing_argument_is_named(self):
+        error = guardrails.validate_args("calculate_kpis", {"period": "2026-Q1", "metric": "revenue"})
+        assert error is not None and "group_by" in error
+
+    def test_extra_argument_is_named(self):
+        error = guardrails.validate_args("calculate_kpis", kpi_args(sql="DROP TABLE orders"))
+        assert error is not None and "sql" in error
+
+    def test_value_must_be_string(self):
+        error = guardrails.validate_args("calculate_kpis", kpi_args(period=2026))
+        assert error is not None and "period" in error
+
+    def test_value_length_limit(self):
+        assert guardrails.validate_args("load_sales_data", {"period": "2026-Q1", "region": "К" * MAX_ARG_CHARS}) is None
+        error = guardrails.validate_args("load_sales_data", {"period": "2026-Q1", "region": "К" * (MAX_ARG_CHARS + 1)})
+        assert error is not None and "region" in error
+
+    def test_period_uses_shared_check(self):
+        with pytest.raises(ValueError) as server:
+            validation.parse_period("Q1 2026")
+        assert guardrails.validate_args("calculate_kpis", kpi_args(period="Q1 2026")) == str(server.value)
+
+    @pytest.mark.parametrize(
+        ("tool", "args", "bad", "allowed", "what"),
+        [
+            ("calculate_kpis", kpi_args(metric="profit"), "profit", validation.METRIC_NAMES, "метрики"),
+            ("calculate_kpis", kpi_args(group_by="city"), "city", validation.GROUP_BY_NAMES, "групування"),
+            (
+                "detect_sales_anomalies",
+                {"period": "2026-Q1", "metric": "avg_check"},  # для аномалій чек не перевіряється
+                "avg_check",
+                validation.ANOMALY_METRICS,
+                "метрики",
+            ),
+            (
+                "export_dashboard",
+                {"report_name": "q1", "format": "xlsx", "period": "2026-Q1"},
+                "xlsx",
+                validation.EXPORT_FORMATS,
+                "формату",
+            ),
+        ],
+    )
+    def test_choices_use_shared_check(self, tool, args, bad, allowed, what):
+        with pytest.raises(ValueError) as server:
+            validation.parse_choice(bad, allowed, what)
+        assert guardrails.validate_args(tool, args) == str(server.value)
+
+    @pytest.mark.parametrize("name", ["../secret", "C:report", "звіт", ""])
+    def test_unsafe_report_name_uses_shared_check(self, name):
+        with pytest.raises(ValueError) as shared:
+            validation.parse_report_name(name)
+        args = {"report_name": name, "format": "csv", "period": "2026-Q1"}
+        assert guardrails.validate_args("export_dashboard", args) == str(shared.value)
+
+    def test_guardrails_do_not_import_server(self):
+        # Агентський шар знає правила з validation, а не з внутрішніх функцій сервера.
+        assert "mcp_server" not in vars(guardrails)
+
+    def test_tool_args_match_server_signatures(self):
+        # TOOL_ARGS не має розійтися з інструментами сервера.
+        for tool, names in guardrails.TOOL_ARGS.items():
+            assert tuple(inspect.signature(getattr(mcp_server, tool)).parameters) == names
