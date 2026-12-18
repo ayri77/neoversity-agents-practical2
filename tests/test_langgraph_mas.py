@@ -481,19 +481,43 @@ class TestMakeRespond:
         assert not reply.tool_calls
 
 
-class TestAgentPrompt:
-    """Крок 3.3в (⏳ заглушка). agent_prompt: називає агента й лишає {today} для вузла моделі кроку 2."""
+class TestAgentPrompts:
+    """Крок 3.3в. prompts.AGENT_PROMPTS: промпт кожного робочого агента.
 
-    def test_agent_prompt_names_agent_and_keeps_today_for_model_node(self):
-        prompt = langgraph_mas.agent_prompt("anomaly_detector")
-        assert "anomaly_detector" in prompt
-        assert "2026-12-18" in prompt.format(today="2026-12-18", detail="коротко")
+    Ключі — рівно AGENTS. Кожен промпт називає свого агента й свої інструменти, має {today} для вузла
+    моделі кроку 2 і форматується з today і detail (detail агентам не потрібен — format його ігнорує).
+    """
+
+    def test_every_agent_has_a_prompt(self):
+        assert set(prompts.AGENT_PROMPTS) == set(AGENTS)
+
+    @pytest.mark.parametrize("name", AGENTS)
+    def test_prompt_names_agent_and_its_tools(self, name):
+        text = prompts.AGENT_PROMPTS[name]
+        assert name in text
+        for tool in permissions.TOOL_PERMISSIONS[name]:
+            assert tool in text
+
+    @pytest.mark.parametrize("name", AGENTS)
+    def test_prompt_takes_today_from_model_node(self, name):
+        text = prompts.AGENT_PROMPTS[name].format(today="2026-12-18", detail="коротко")
+        assert "2026-12-18" in text
+
+    def test_only_reviewer_prompt_mentions_export(self):
+        for name in AGENTS:
+            assert ("export_dashboard" in prompts.AGENT_PROMPTS[name]) == (name == "report_reviewer")
+
+    def test_supervisor_knows_data_loader_reads_comments(self):
+        # Опис load_sales_data: огляд регіону з коментарями покупців, а не «рядки продажів».
+        assert "коментарі покупців" in prompts.SUPERVISOR_PROMPT
+        assert "рядки продажів" not in prompts.SUPERVISOR_PROMPT
 
 
 class TestBuildSystem:
     """Крок 3.3. build_system збирає все разом.
 
-    - для кожного агента: build_agent(model, tools_for(name, tools), agent_prompt(name)) → make_worker;
+    - для кожного агента: build_agent(model, tools_for(name, tools), prompts.AGENT_PROMPTS[name])
+      → make_worker;
     - фінальна відповідь (3.3б): build_agent(model, tools_for("supervisor", tools), prompts.RESPOND_PROMPT)
       → make_respond;
     - make_decide(model) і build_mas.
@@ -503,6 +527,11 @@ class TestBuildSystem:
         langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())
         for name in AGENTS:
             assert set(fake_agents[name]["tools"]) == permissions.TOOL_PERMISSIONS[name]
+
+    def test_build_system_gives_each_agent_its_prompt(self, fake_agents):
+        langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())
+        for name in AGENTS:
+            assert fake_agents[name]["prompt"] == prompts.AGENT_PROMPTS[name]
 
     def test_respond_gets_supervisor_tools_and_its_prompt(self, fake_agents):
         langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())

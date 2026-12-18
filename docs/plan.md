@@ -9,7 +9,7 @@
 | 0 | Папка, git, uv на Python 3.12, залежності | — | готово |
 | 1 | Дані + `mcp_server.py`: 4 інструменти над SQLite, конверт `{status, data/error}`, валідація аргументів (період, регіон, метрика; регістр нормалізується, а не відхиляється). `export_dashboard` пише справжній CSV/JSON для Power BI | MCP 1.5 | готово |
 | 2 | Один агент у LangGraph отримує інструменти з сервера через `langchain-mcp-adapters`; async (`ainvoke`) | MCP (інтеграція) | готово 16.12 |
-| 3 | Supervisor + 4 агенти (data_loader, sales_analyst, anomaly_detector, report_reviewer), handoff, свій набір інструментів у кожного | LangGraph 1.5 | — |
+| 3 | Supervisor + 4 агенти (data_loader, sales_analyst, anomaly_detector, report_reviewer), handoff, свій набір інструментів у кожного | LangGraph 1.5 | система зібрана 18.12 (3.1–3.3в); далі живий прогін |
 | 4 | Guardrails: injection на вході; allowlist + валідація аргументів; PII redaction на виході; доменні правила (без експорту до KPI й перевірки аномалій, без порожніх метрик) | Guardrails 1.5 | — |
 | 5 | HITL на `export_dashboard` + `AsyncSqliteSaver` | HITL 0.5 | — |
 | 6 | Tracing: LangSmith або Langfuse (обираємо той, що покриває обидва фреймворки) | Tracing 0.5 | — |
