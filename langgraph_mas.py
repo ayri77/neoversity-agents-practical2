@@ -92,16 +92,21 @@ async def supervisor(state: MasState, decide: Decide) -> Command:
     """Вузол супервізора: питає decide, кого кликати, і перетворює відповідь на перехід.
 
     Повідомлень у розмову не додає: рішення — це дані для коду, а не репліка користувачу.
+    Ідучи в respond, лишає в task, навіщо його кличуть: відповісти, перепитати чи сказати,
+    що відповідь неповна.
     """
     hops = state.get("hops", 0)
 
     # Ліміт перевіряємо до виклику decide: зайвий виклик моделі нічого б не змінив.
+    # Доручення про обрив пише код, а не модель: на цьому кроці модель і не викликається.
     if hops >= MAX_HOPS:
-        return Command(goto="respond")
+        return Command(goto="respond", update={"task": prompts.HOP_LIMIT_TASK})
 
     route = await decide(state)
     if route.next == FINISH:
-        return Command(goto="respond")
+        # Пишемо й порожнє task: інакше respond прочитав би старе доручення агента як своє.
+        # Непорожнє — що уточнити в користувача (правило «бракує періоду» з промпта супервізора).
+        return Command(goto="respond", update={"task": route.task})
 
     return Command(goto=route.next, update={"task": route.task, "hops": hops + 1})
 

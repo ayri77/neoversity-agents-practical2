@@ -477,3 +477,49 @@ class TestMain:
         mas_console()
         with pytest.raises(SystemExit, match="OPENAI_MODEL"):
             await langgraph_mas.main()
+
+
+class TestSupervisorTaskForRespond:
+    """Крок 3.3б. Що супервізор лишає в task для фінальної відповіді.
+
+    - FINISH: task = route.task — і порожнє теж, щоб respond не прочитав старе доручення агента
+      як своє. Непорожнє — що уточнити в користувача (правило промпта «бракує періоду»).
+    - Ліміт MAX_HOPS: task = prompts.HOP_LIMIT_TASK — код, а не модель, каже respond, що відповідь неповна.
+    - hops при цьому не змінюється: це не передача роботи агенту.
+    """
+
+    @staticmethod
+    async def respond_sees(decide, **extra):
+        seen: dict = {}
+
+        async def respond(state):
+            seen["task"] = state.get("task")
+            seen["hops"] = state.get("hops")
+            return {"messages": [AIMessage("Фінальна відповідь")]}
+
+        graph = langgraph_mas.build_mas(decide, make_workers([]), respond)
+        await graph.ainvoke({"messages": [HumanMessage("Яка виручка?")], **extra})
+        return seen
+
+    async def test_finish_passes_clarification_to_respond(self):
+        decide = Script(Route(next="FINISH", task="уточнити період"))
+        seen = await self.respond_sees(decide)
+        assert seen["task"] == "уточнити період"
+
+    async def test_finish_without_task_clears_agent_task(self):
+        decide = Script(Route(next="sales_analyst", task="виручка 2026-Q1"), Route(next="FINISH"))
+        seen = await self.respond_sees(decide)
+        assert seen["task"] == ""
+
+    async def test_hop_limit_tells_respond_answer_is_incomplete(self):
+        seen = await self.respond_sees(Always("sales_analyst"))
+        assert seen["task"] == prompts.HOP_LIMIT_TASK
+        assert seen["hops"] == langgraph_mas.MAX_HOPS
+
+    async def test_finish_does_not_count_as_handoff(self):
+        decide = Script(Route(next="sales_analyst", task="x"), Route(next="FINISH", task="уточнити"))
+        seen = await self.respond_sees(decide)
+        assert seen["hops"] == 1
+
+    def test_hop_limit_task_is_written(self):
+        assert prompts.HOP_LIMIT_TASK.strip()
