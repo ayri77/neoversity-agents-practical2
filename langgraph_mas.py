@@ -19,12 +19,16 @@ decide, workers і respond передаються ззовні. У тестах 
     make_worker(name, agent)                    ✅ 3.3а  підграф агента → вузол
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
-    make_respond(model)                         ⏳ 3.3б  фінальна відповідь користувачу
+    make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу
     build_system(model, tools)                  ✅ 3.3   збирає все разом; ⏳ 3.3в — промпти агентів
     main()                                      ✅ 3.3   чат у консолі, як на кроці 2
 
 Хто кого викликає:
-    main → build_system → build_agent ×4 → make_worker ×4 → make_decide, make_respond → build_mas
+    main → build_system:
+        build_agent + make_worker   — для кожного з чотирьох агентів
+        build_agent + make_respond  — фінальна відповідь
+        make_decide                 — мозок супервізора
+        build_mas                   — зʼєднати все в граф
 
 Запуск діалогу: python langgraph_mas.py (потрібен .env з OPENAI_API_KEY і OPENAI_MODEL).
 """
@@ -214,16 +218,32 @@ def make_decide(model: BaseChatModel) -> Decide:
     return decide
 
 
-def make_respond(model: BaseChatModel) -> Node:
+def make_respond(agent: Runnable) -> Node:
     """Фінальна відповідь користувачу — єдине «вікно», через яке система говорить з людиною.
 
-    ⏳ ЗАГЛУШКА, наповнить крок 3.3б: модель з format_numbers і рівнем деталізації переказує
-    сирі числа агентів людською мовою. Зараз — без моделі: повторює репліку останнього агента.
+    agent — підграф build_agent з format_numbers і RESPOND_PROMPT: переказує сирі числа агентів
+    людською мовою на поточному рівні деталізації. Як і make_worker, це фабрика-замикання.
     """
 
     async def respond(state: MasState) -> dict:
-        last = state["messages"][-1]
-        return {"messages": [AIMessage(last.content)]}
+        # На відміну від агентів, бачить усю розмову: потрібні числа агентів і контекст «а в Києві?».
+        # Копія, а не сам список стану: доручення нижче не має потрапити в історію.
+        messages = state["messages"].copy()
+
+        # Доручення супервізора: що уточнити в користувача або що відповідь неповна (ліміт).
+        task = state.get("task")
+        if task:
+            messages.append(HumanMessage(task, name="supervisor"))
+
+        payload = {
+            "messages": messages,
+            # Рівень потрібен і промпту, і format_numbers: точність числа бере код зі стану підграфа.
+            "detail": state.get("detail", prompts.DEFAULT_DETAIL),
+        }
+        result = await agent.ainvoke(payload)
+
+        # Без імені: це вже голос системи, а не агента. Виклики format_numbers лишаються в підграфі.
+        return {"messages": [AIMessage(result["messages"][-1].content)]}
 
     return respond
 
@@ -254,7 +274,12 @@ def build_system(model: BaseChatModel, tools: list[BaseTool]) -> Runnable:
         # Доти від експорту без згоди стримує тільки промпт супервізора («лише на явне прохання»).
         agent = build_agent(model, tools_for(name, tools), agent_prompt(name))
         workers[name] = make_worker(name, agent)
-    return build_mas(make_decide(model), workers, make_respond(model))
+
+    # Фінальна відповідь — теж підграф кроку 2: format_numbers — інструмент, тож потрібен цикл
+    # «модель → інструмент → модель». Інструменти — супервізора: за таблицею дозволів лише format_numbers.
+    responder = build_agent(model, tools_for("supervisor", tools), prompts.RESPOND_PROMPT)
+
+    return build_mas(make_decide(model), workers, make_respond(responder))
 
 
 async def main() -> None:

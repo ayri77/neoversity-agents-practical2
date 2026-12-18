@@ -153,12 +153,19 @@ def analyst_then_finish() -> RouterModel:
 
 @pytest.fixture
 def fake_agents(monkeypatch):
-    """Підміняє build_agent: записує, що отримав кожен агент, і повертає FakeAgent."""
+    """Підміняє build_agent: записує, що отримав кожен підграф, і повертає FakeAgent.
+
+    Ключ — роль: імʼя агента (його промпт називає агента) або "respond" (промпт RESPOND_PROMPT).
+    """
     built: dict = {}
 
     def fake_build_agent(model, tools, system_prompt):
-        agent = FakeAgent(f"відповідь {len(built)}")
-        built[len(built)] = {"tools": [t.name for t in tools], "prompt": system_prompt, "agent": agent}
+        if system_prompt == prompts.RESPOND_PROMPT:
+            role = "respond"
+        else:
+            role = next(name for name in AGENTS if name in system_prompt)
+        agent = FakeAgent(f"відповідь {role}")
+        built[role] = {"tools": [t.name for t in tools], "prompt": system_prompt, "agent": agent}
         return agent
 
     monkeypatch.setattr(langgraph_mas, "build_agent", fake_build_agent)
@@ -420,15 +427,58 @@ class TestMakeDecide:
 
 
 class TestMakeRespond:
-    """Крок 3.3б (⏳ заглушка). make_respond: AIMessage з текстом останньої репліки, без імені."""
+    """Крок 3.3б-3. make_respond і RESPOND_PROMPT: фінальна відповідь — «єдине вікно» до людини.
 
-    async def test_skeleton_respond_repeats_last_reply(self):
-        respond = langgraph_mas.make_respond(model=None)
-        update = await respond({"messages": [HumanMessage("Q"), AIMessage("55358959.5", name="sales_analyst")]})
+    make_respond(agent) -> async (state) -> dict, де agent — підграф build_agent із format_numbers.
+    Вхід: {"messages": [уся розмова, HumanMessage(task, name="supervisor") — якщо task непорожнє],
+           "detail": detail зі стану або prompts.DEFAULT_DETAIL}.
+    Вихід: {"messages": [AIMessage(content фінальної відповіді підграфа)]} — без імені: це вже
+           голос системи, а не агента; виклики format_numbers лишаються в підграфі.
+    """
+
+    def test_prompt_takes_today_and_detail(self):
+        text = prompts.RESPOND_PROMPT.format(today="2026-12-18", detail="коротко — число")
+        assert "2026-12-18" in text
+        assert "коротко — число" in text
+
+    def test_prompt_names_agents_tool_and_separator(self):
+        for word in (*AGENTS, "supervisor", "format_numbers"):
+            assert word in prompts.RESPOND_PROMPT
+        assert prompts.CALCULATION_SEPARATOR in prompts.RESPOND_PROMPT
+
+    async def test_respond_sees_whole_conversation_then_task(self):
+        agent = FakeAgent("Уточніть, будь ласка, період.")
+        respond = langgraph_mas.make_respond(agent)
+        await respond({"messages": conversation(), "task": "уточнити період", "detail": "short"})
+        sent = agent.inputs[0]["messages"]
+        assert sent[:-1] == conversation()
+        assert isinstance(sent[-1], HumanMessage)
+        assert sent[-1].content == "уточнити період"
+        assert sent[-1].name == "supervisor"
+
+    @pytest.mark.parametrize("extra", [{"task": ""}, {}])
+    async def test_respond_without_task_sees_only_conversation(self, extra):
+        agent = FakeAgent()
+        respond = langgraph_mas.make_respond(agent)
+        await respond({"messages": conversation(), "detail": "short", **extra})
+        assert agent.inputs[0]["messages"] == conversation()
+
+    async def test_respond_passes_detail_or_default(self):
+        agent = FakeAgent()
+        respond = langgraph_mas.make_respond(agent)
+        await respond({"messages": conversation(), "detail": "detailed"})
+        await respond({"messages": conversation()})
+        assert [payload["detail"] for payload in agent.inputs] == ["detailed", prompts.DEFAULT_DETAIL]
+
+    async def test_respond_returns_one_unnamed_reply(self):
+        respond = langgraph_mas.make_respond(FakeAgent("Виручка за 2026-Q1 — 55,4 млн."))
+        update = await respond({"messages": conversation(), "detail": "short"})
+        assert set(update) == {"messages"}
         [reply] = update["messages"]
         assert isinstance(reply, AIMessage)
-        assert reply.content == "55358959.5"
-        assert reply.name is None  # це вже голос системи, а не агента
+        assert reply.content == "Виручка за 2026-Q1 — 55,4 млн."
+        assert reply.name is None
+        assert not reply.tool_calls
 
 
 class TestAgentPrompt:
@@ -441,24 +491,35 @@ class TestAgentPrompt:
 
 
 class TestBuildSystem:
-    """Крок 3.3. build_system: build_agent(model, tools_for(name, tools), agent_prompt(name)) для
-    кожного агента, make_worker, make_decide, make_respond, build_mas."""
+    """Крок 3.3. build_system збирає все разом.
+
+    - для кожного агента: build_agent(model, tools_for(name, tools), agent_prompt(name)) → make_worker;
+    - фінальна відповідь (3.3б): build_agent(model, tools_for("supervisor", tools), prompts.RESPOND_PROMPT)
+      → make_respond;
+    - make_decide(model) і build_mas.
+    """
 
     def test_build_system_gives_each_agent_only_its_tools(self, fake_agents):
         langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())
-        assert len(fake_agents) == len(AGENTS)
-        for name, built in zip(AGENTS, fake_agents.values(), strict=True):
-            assert set(built["tools"]) == permissions.TOOL_PERMISSIONS[name]
-            assert name in built["prompt"]
+        for name in AGENTS:
+            assert set(fake_agents[name]["tools"]) == permissions.TOOL_PERMISSIONS[name]
+
+    def test_respond_gets_supervisor_tools_and_its_prompt(self, fake_agents):
+        langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())
+        assert set(fake_agents["respond"]["tools"]) == permissions.TOOL_PERMISSIONS["supervisor"]
+        assert fake_agents["respond"]["prompt"] == prompts.RESPOND_PROMPT
 
     async def test_build_system_runs_question_through_analyst(self, fake_agents):
         graph = langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())
         result = await graph.ainvoke({"messages": [HumanMessage("Яка виручка?")], "detail": "short"})
-        analyst = fake_agents[AGENTS.index("sales_analyst")]["agent"]
-        others = [b["agent"] for i, b in fake_agents.items() if i != AGENTS.index("sales_analyst")]
+        analyst = fake_agents["sales_analyst"]["agent"]
+        responder = fake_agents["respond"]["agent"]
+        others = [fake_agents[name]["agent"] for name in AGENTS if name != "sales_analyst"]
         assert len(analyst.inputs) == 1
         assert all(agent.inputs == [] for agent in others)  # супервізор кликав лише аналітика
-        assert result["messages"][-1].content == analyst.answer
+        # Відповідь пише respond, і бачить він репліку аналітика.
+        assert analyst.answer in [m.content for m in responder.inputs[0]["messages"]]
+        assert result["messages"][-1].content == responder.answer
 
 
 class TestMain:
@@ -468,9 +529,8 @@ class TestMain:
         mas_console("Яка виручка?", "exit")
         await langgraph_mas.main()
         printed = capsys.readouterr().out
-        analyst = fake_agents[AGENTS.index("sales_analyst")]["agent"]
         assert "· sales_analyst" in printed
-        assert analyst.answer in printed
+        assert fake_agents["respond"]["agent"].answer in printed
 
     async def test_main_without_model_name_stops_before_dialogue(self, mas_console, monkeypatch):
         monkeypatch.delenv("OPENAI_MODEL")
