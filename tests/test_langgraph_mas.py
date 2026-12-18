@@ -123,6 +123,20 @@ def conversation():
     ]
 
 
+def answered_question():
+    """Одне питання й дві репліки агентів на нього — так стан виглядає перед respond."""
+    return [
+        HumanMessage("Яка виручка за Q1 2026?"),
+        AIMessage("Виручка 2026-Q1: 55358959.5", name="sales_analyst"),
+        AIMessage("виручка 2026-Q1: підтверджено", name="report_reviewer"),
+    ]
+
+
+def conversation_question(sent):
+    """Останній HumanMessage із надісланих — питання, на яке відповідає respond."""
+    return next(m for m in reversed(sent) if isinstance(m, HumanMessage))
+
+
 ALL_TOOLS = sorted(set().union(*permissions.TOOL_PERMISSIONS.values()))
 
 
@@ -427,13 +441,17 @@ class TestMakeDecide:
 
 
 class TestMakeRespond:
-    """Крок 3.3б-3. make_respond і RESPOND_PROMPT: фінальна відповідь — «єдине вікно» до людини.
+    """Кроки 3.3б-3 і 3.3г. make_respond і RESPOND_PROMPT: фінальна відповідь — «єдине вікно».
 
     make_respond(agent) -> async (state) -> dict, де agent — підграф build_agent із format_numbers.
-    Вхід: {"messages": [уся розмова, HumanMessage(task, name="supervisor") — якщо task непорожнє],
-           "detail": detail зі стану або prompts.DEFAULT_DETAIL}.
-    Вихід: {"messages": [AIMessage(content фінальної відповіді підграфа)]} — без імені: це вже
-           голос системи, а не агента; виклики format_numbers лишаються в підграфі.
+    Стан ділиться за останнім HumanMessage (питанням користувача):
+      історія — усе до питання; репліки — усе після нього (відповіді агентів на це питання).
+    Вхід агента: {"messages": [*історія, блок?, питання], "detail": detail або DEFAULT_DETAIL}.
+      блок — SystemMessage, частини через порожній рядок, і лише коли є хоч одна частина:
+        RESPOND_DATA_HEADER + "\n" + репліки «{name}: {content}» через порожній рядок — якщо репліки є;
+        f"{RESPOND_TASK_LABEL} {task}" — якщо task непорожнє.
+      Питання користувача — завжди останнє. Стан не змінюється.
+    Вихід: {"messages": [AIMessage(content фінальної відповіді підграфа)]} — без імені.
     """
 
     def test_prompt_takes_today_and_detail(self):
@@ -446,22 +464,68 @@ class TestMakeRespond:
             assert word in prompts.RESPOND_PROMPT
         assert prompts.CALCULATION_SEPARATOR in prompts.RESPOND_PROMPT
 
-    async def test_respond_sees_whole_conversation_then_task(self):
-        agent = FakeAgent("Уточніть, будь ласка, період.")
-        respond = langgraph_mas.make_respond(agent)
-        await respond({"messages": conversation(), "task": "уточнити період", "detail": "short"})
-        sent = agent.inputs[0]["messages"]
-        assert sent[:-1] == conversation()
-        assert isinstance(sent[-1], HumanMessage)
-        assert sent[-1].content == "уточнити період"
-        assert sent[-1].name == "supervisor"
+    def test_prompt_explains_data_block(self):
+        assert "Дані від агентів" in prompts.RESPOND_DATA_HEADER
+        assert "Дані від агентів" in prompts.RESPOND_PROMPT
 
-    @pytest.mark.parametrize("extra", [{"task": ""}, {}])
-    async def test_respond_without_task_sees_only_conversation(self, extra):
+    def test_supervisor_leaves_task_empty_on_plain_finish(self):
+        assert "task порожній" in prompts.SUPERVISOR_PROMPT
+
+    async def test_question_is_last_and_history_kept(self):
         agent = FakeAgent()
         respond = langgraph_mas.make_respond(agent)
-        await respond({"messages": conversation(), "detail": "short", **extra})
-        assert agent.inputs[0]["messages"] == conversation()
+        await respond({"messages": conversation(), "detail": "short"})
+        sent = agent.inputs[0]["messages"]
+        assert sent[-1] is conversation_question(sent)
+        assert sent[-1].content == "А в Києві?"
+        assert sent[:3] == conversation()[:3]  # історія до питання — без змін
+
+    async def test_agent_replies_go_into_block_before_question(self):
+        agent = FakeAgent()
+        respond = langgraph_mas.make_respond(agent)
+        await respond({"messages": answered_question(), "detail": "short"})
+        sent = agent.inputs[0]["messages"]
+        assert len(sent) == 2
+        block, question = sent
+        assert isinstance(block, SystemMessage)
+        assert question.content == "Яка виручка за Q1 2026?"
+        assert block.content == (
+            f"{prompts.RESPOND_DATA_HEADER}\n"
+            "sales_analyst: Виручка 2026-Q1: 55358959.5\n\n"
+            "report_reviewer: виручка 2026-Q1: підтверджено"
+        )
+
+    async def test_task_goes_into_block_after_replies(self):
+        agent = FakeAgent()
+        respond = langgraph_mas.make_respond(agent)
+        await respond({"messages": answered_question(), "task": "Ліміт вичерпано.", "detail": "short"})
+        block = agent.inputs[0]["messages"][-2]
+        assert block.content.startswith(prompts.RESPOND_DATA_HEADER)
+        assert block.content.endswith(f"\n\n{prompts.RESPOND_TASK_LABEL} Ліміт вичерпано.")
+
+    async def test_task_without_replies_is_whole_block(self):
+        agent = FakeAgent("Уточніть, будь ласка, період.")
+        respond = langgraph_mas.make_respond(agent)
+        question = HumanMessage("Яка виручка?")
+        await respond({"messages": [question], "task": "уточнити період", "detail": "short"})
+        block, last = agent.inputs[0]["messages"]
+        assert isinstance(block, SystemMessage)
+        assert block.content == f"{prompts.RESPOND_TASK_LABEL} уточнити період"
+        assert last is question
+
+    @pytest.mark.parametrize("extra", [{"task": ""}, {}])
+    async def test_no_replies_no_task_means_no_block(self, extra):
+        agent = FakeAgent()
+        respond = langgraph_mas.make_respond(agent)
+        question = HumanMessage("Привіт")
+        await respond({"messages": [question], "detail": "short", **extra})
+        assert agent.inputs[0]["messages"] == [question]
+
+    async def test_state_is_not_changed(self):
+        respond = langgraph_mas.make_respond(FakeAgent())
+        messages = answered_question()
+        await respond({"messages": messages, "task": "уточнити", "detail": "short"})
+        assert messages == answered_question()
 
     async def test_respond_passes_detail_or_default(self):
         agent = FakeAgent()
@@ -546,8 +610,10 @@ class TestBuildSystem:
         others = [fake_agents[name]["agent"] for name in AGENTS if name != "sales_analyst"]
         assert len(analyst.inputs) == 1
         assert all(agent.inputs == [] for agent in others)  # супервізор кликав лише аналітика
-        # Відповідь пише respond, і бачить він репліку аналітика.
-        assert analyst.answer in [m.content for m in responder.inputs[0]["messages"]]
+        # Відповідь пише respond: репліка аналітика — у блоці даних, питання — останнім.
+        sent = responder.inputs[0]["messages"]
+        assert f"sales_analyst: {analyst.answer}" in sent[-2].content
+        assert sent[-1].content == "Яка виручка?"
         assert result["messages"][-1].content == responder.answer
 
 

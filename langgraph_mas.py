@@ -222,17 +222,42 @@ def make_respond(agent: Runnable) -> Node:
 
     agent — підграф build_agent з format_numbers і RESPOND_PROMPT: переказує сирі числа агентів
     людською мовою на поточному рівні деталізації. Як і make_worker, це фабрика-замикання.
+
+    Вхід підграфа: [*історія, блок, питання]. Питання користувача — завжди останнє: перший живий
+    прогін показав (trace), що доручення в ролі user модель бере за слова користувача й відповідає
+    йому, а репліки агентів після питання — за свої власні відповіді (крок 3.3г).
     """
 
     async def respond(state: MasState) -> dict:
-        # На відміну від агентів, бачить усю розмову: потрібні числа агентів і контекст «а в Києві?».
-        # Копія, а не сам список стану: доручення нижче не має потрапити в історію.
-        messages = state["messages"].copy()
+        # Питання — останній HumanMessage: репліки агентів і доручення в стан як HumanMessage не
+        # потрапляють. Шукаємо з кінця й переводимо номер у reversed на номер у звичайному списку.
+        question_idx = None
+        for idx, message in enumerate(reversed(state["messages"])):
+            if isinstance(message, HumanMessage):
+                question_idx = idx
+                break
+        question_idx = len(state["messages"]) - question_idx - 1
 
-        # Доручення супервізора: що уточнити в користувача або що відповідь неповна (ліміт).
+        # Усе після питання — відповіді агентів на нього; кожну підписуємо іменем агента.
+        lines = []
+        for reply in state["messages"][question_idx + 1 :]:
+            lines.append(f"{reply.name}: {reply.content}")
+
+        # Блок — довідка від системи, тому SystemMessage, а не HumanMessage. Дві частини, кожна
+        # лише якщо є що сказати: дані агентів і доручення супервізора (уточнення або ліміт).
         task = state.get("task")
+        blocks = []
+        if lines:
+            blocks.append(prompts.RESPOND_DATA_HEADER + "\n" + "\n\n".join(lines))
         if task:
-            messages.append(HumanMessage(task, name="supervisor"))
+            blocks.append(f"{prompts.RESPOND_TASK_LABEL} {task}")
+
+        # Історія — як була; блок, якщо є; питання — той самий обʼєкт зі стану, останнім.
+        # Зрізи створюють нові списки, тож стан не змінюється.
+        messages = [*state["messages"][:question_idx]]
+        if blocks:
+            messages.append(SystemMessage("\n\n".join(blocks)))
+        messages.append(state["messages"][question_idx])
 
         payload = {
             "messages": messages,
