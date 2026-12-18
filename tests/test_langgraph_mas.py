@@ -19,16 +19,20 @@ workers не збігаються з AGENTS (бракує чи зайвий) —
 
 from __future__ import annotations
 
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from pydantic import ValidationError
 
+import config
 import langgraph_mas
 import permissions
 import prompts
 from langgraph_mas import Route
+
+# ================================ Помічники ================================
 
 AGENTS = ("data_loader", "sales_analyst", "anomaly_detector", "report_reviewer")
 
@@ -87,140 +91,6 @@ async def run(decide, question="Яка виручка за Q1 2026?", **extra):
     return result, log
 
 
-# Route: модель не може вигадати агента
-
-
-def test_route_accepts_every_agent_and_finish():
-    for name in (*AGENTS, "FINISH"):
-        assert Route(next=name).next == name
-
-
-@pytest.mark.parametrize("name", ["supervisor", "Sales_Analyst", "export_dashboard", ""])
-def test_route_rejects_unknown_target(name):
-    with pytest.raises(ValidationError):
-        Route(next=name)
-
-
-def test_route_task_defaults_to_empty():
-    assert Route(next="FINISH").task == ""
-
-
-def test_module_constants():
-    assert langgraph_mas.AGENTS == AGENTS
-    assert langgraph_mas.FINISH == "FINISH"
-    assert isinstance(langgraph_mas.MAX_HOPS, int) and langgraph_mas.MAX_HOPS > 0
-
-
-# Маршрути
-
-
-async def test_finish_at_once_goes_straight_to_respond():
-    decide = Script(Route(next="FINISH"))
-    result, log = await run(decide)
-    assert log == [("respond", None)]
-    assert result["messages"][-1].content == "Фінальна відповідь"
-
-
-async def test_simple_question_route():
-    # Маршрут 1 з плану: аналітик → ревʼюер → відповідь
-    decide = Script(
-        Route(next="sales_analyst", task="виручка за 2026-Q1"),
-        Route(next="report_reviewer", task="перевір числа"),
-        Route(next="FINISH"),
-    )
-    _, log = await run(decide)
-    assert log == [
-        ("sales_analyst", "виручка за 2026-Q1"),
-        ("report_reviewer", "перевір числа"),
-        ("respond", None),
-    ]
-
-
-async def test_control_returns_to_supervisor_after_each_agent():
-    decide = Script(Route(next="data_loader"), Route(next="anomaly_detector"), Route(next="FINISH"))
-    await run(decide)
-    # Супервізора спитали тричі: на старті й після кожного з двох агентів
-    assert len(decide.seen) == 3
-    assert decide.seen[1]["messages"][-1].name == "data_loader"
-    assert decide.seen[2]["messages"][-1].name == "anomaly_detector"
-
-
-async def test_conversation_keeps_all_replies_in_order():
-    decide = Script(Route(next="sales_analyst"), Route(next="report_reviewer"), Route(next="FINISH"))
-    result, _ = await run(decide)
-    contents = [m.content for m in result["messages"]]
-    assert contents == [
-        "Яка виручка за Q1 2026?",
-        "sales_analyst: готово",
-        "report_reviewer: готово",
-        "Фінальна відповідь",
-    ]
-
-
-async def test_supervisor_does_not_add_messages_itself():
-    # Рішення супервізора — дані в стані (task), а не репліки в розмові
-    decide = Script(Route(next="sales_analyst", task="виручка"), Route(next="FINISH"))
-    result, _ = await run(decide)
-    assert len(result["messages"]) == 3
-
-
-# Ліміт передач
-
-
-async def test_hop_limit_stops_endless_loop():
-    decide = Always("sales_analyst")
-    result, log = await run(decide)
-    limit = langgraph_mas.MAX_HOPS
-    assert log.count(("sales_analyst", "ще раз")) == limit
-    assert log[-1] == ("respond", None)
-    # Після ліміту decide більше не питають: зайвий виклик моделі нічого не змінить
-    assert decide.calls == limit
-    assert result["hops"] == limit
-
-
-async def test_hops_count_handoffs():
-    decide = Script(Route(next="data_loader"), Route(next="sales_analyst"), Route(next="FINISH"))
-    result, _ = await run(decide)
-    assert result["hops"] == 2
-
-
-async def test_hops_start_from_input():
-    limit = langgraph_mas.MAX_HOPS
-    decide = Always("sales_analyst")
-    _, log = await run(decide, hops=limit - 1)
-    assert log.count(("sales_analyst", "ще раз")) == 1
-    assert decide.calls == 1
-
-
-# Збирання графа
-
-
-def test_missing_worker_raises():
-    log: list = []
-    workers = make_workers(log)
-    del workers["anomaly_detector"]
-    with pytest.raises(ValueError, match="anomaly_detector"):
-        langgraph_mas.build_mas(Script(), workers, make_respond(log))
-
-
-def test_extra_worker_raises():
-    log: list = []
-    workers = make_workers(log)
-    workers["export_bot"] = workers["data_loader"]
-    with pytest.raises(ValueError, match="export_bot"):
-        langgraph_mas.build_mas(Script(), workers, make_respond(log))
-
-
-# make_worker: підграф build_agent як вузол-агент (крок 3.3а)
-#
-# make_worker(name, agent) -> async (state) -> dict, де agent — скомпільований підграф (має ainvoke).
-# Вхід агента: {"messages": [останнє HumanMessage розмови, HumanMessage(task, name="supervisor")],
-#               "detail": detail зі стану або prompts.DEFAULT_DETAIL}. Порожнє чи відсутнє task —
-#               лише питання користувача. Відповіді інших агентів агент не бачить.
-# Вихід: {"messages": [AIMessage(content фінальної відповіді підграфа, name=name)]} — і нічого більше:
-#        виклики інструментів лишаються всередині підграфа, task і hops вузол не змінює.
-
-
 class FakeAgent:
     """Підграф-заглушка: запамʼятовує вхід і відповідає з «внутрішньою кухнею» інструментів."""
 
@@ -253,85 +123,6 @@ def conversation():
     ]
 
 
-async def test_worker_sees_last_question_and_task():
-    agent = FakeAgent()
-    node = langgraph_mas.make_worker("sales_analyst", agent)
-    await node({"messages": conversation(), "task": "виручка Київ 2026-Q1", "detail": "short"})
-    sent = agent.inputs[0]["messages"]
-    assert len(sent) == 2
-    assert isinstance(sent[0], HumanMessage) and sent[0].content == "А в Києві?"
-    assert isinstance(sent[1], HumanMessage)
-    assert sent[1].content == "виручка Київ 2026-Q1"
-    assert sent[1].name == "supervisor"
-
-
-@pytest.mark.parametrize("extra", [{"task": ""}, {}])
-async def test_worker_without_task_gets_only_question(extra):
-    agent = FakeAgent()
-    node = langgraph_mas.make_worker("data_loader", agent)
-    await node({"messages": conversation(), "detail": "short", **extra})
-    sent = agent.inputs[0]["messages"]
-    assert [m.content for m in sent] == ["А в Києві?"]
-
-
-async def test_worker_passes_detail_from_state():
-    agent = FakeAgent()
-    node = langgraph_mas.make_worker("sales_analyst", agent)
-    await node({"messages": conversation(), "task": "x", "detail": "detailed"})
-    assert agent.inputs[0]["detail"] == "detailed"
-
-
-async def test_worker_without_detail_uses_default():
-    agent = FakeAgent()
-    node = langgraph_mas.make_worker("sales_analyst", agent)
-    await node({"messages": conversation(), "task": "x"})
-    assert agent.inputs[0]["detail"] == prompts.DEFAULT_DETAIL
-
-
-async def test_worker_returns_only_final_reply_with_its_name():
-    node = langgraph_mas.make_worker("anomaly_detector", FakeAgent("Аномалій немає"))
-    update = await node({"messages": conversation(), "task": "x", "detail": "short"})
-    assert set(update) == {"messages"}  # task і hops вузол агента не чіпає
-    [reply] = update["messages"]
-    assert isinstance(reply, AIMessage)
-    assert reply.content == "Аномалій немає"
-    assert reply.name == "anomaly_detector"
-    assert not reply.tool_calls
-
-
-async def test_workers_in_graph_do_not_see_each_other():
-    agents = {name: FakeAgent(f"{name}: числа") for name in AGENTS}
-    workers = {name: langgraph_mas.make_worker(name, agent) for name, agent in agents.items()}
-    decide = Script(
-        Route(next="data_loader", task="завантаж Q1"),
-        Route(next="sales_analyst", task="виручка Q1"),
-        Route(next="FINISH"),
-    )
-    graph = langgraph_mas.build_mas(decide, workers, make_respond([]))
-    result = await graph.ainvoke({"messages": [HumanMessage("Яка виручка за Q1 2026?")], "detail": "short"})
-
-    seen = [m.content for m in agents["sales_analyst"].inputs[0]["messages"]]
-    assert seen == ["Яка виручка за Q1 2026?", "виручка Q1"]
-    # У спільній розмові — питання, по одній репліці від кожного агента й фінальна відповідь.
-    assert [type(m).__name__ for m in result["messages"]] == [
-        "HumanMessage",
-        "AIMessage",
-        "AIMessage",
-        "AIMessage",
-    ]
-    assert [m.name for m in result["messages"][1:3]] == ["data_loader", "sales_analyst"]
-
-
-# Ходячий скелет (крок 3.3): усе зібрано разом, заглушки — найпростіші.
-#
-# make_decide(model) — заглушка: остання репліка — питання користувача → Route(sales_analyst,
-#   task=текст питання); інакше FINISH. Модель не викликається.
-# make_respond(model) — заглушка: AIMessage з текстом останньої репліки, без імені.
-# agent_prompt(name) — заглушка: називає агента й лишає {today} для вузла моделі кроку 2.
-# build_system(model, tools) — build_agent(model, tools_for(name, tools), agent_prompt(name)) для
-#   кожного агента, make_worker, make_decide, make_respond, build_mas.
-# main() — консольний діалог, як на кроці 2: друкує, які агенти працювали, і відповідь.
-
 ALL_TOOLS = sorted(set().union(*permissions.TOOL_PERMISSIONS.values()))
 
 
@@ -339,31 +130,25 @@ def stub_tools():
     return [SimpleNamespace(name=name) for name in ALL_TOOLS]
 
 
-async def test_skeleton_decide_sends_question_to_analyst():
-    decide = langgraph_mas.make_decide(model=None)
-    route = await decide({"messages": [HumanMessage("Яка виручка за Q1 2026?")]})
-    assert route == Route(next="sales_analyst", task="Яка виручка за Q1 2026?")
+class RouterModel:
+    """Модель-заглушка для супервізора: віддає заготовлені Route й запамʼятовує запити."""
+
+    def __init__(self, *routes: Route):
+        self.routes = list(routes)
+        self.schemas: list = []
+        self.requests: list[list] = []
+
+    def with_structured_output(self, schema):
+        self.schemas.append(schema)
+        return self
+
+    async def ainvoke(self, request):
+        self.requests.append(request)
+        return self.routes.pop(0)
 
 
-async def test_skeleton_decide_finishes_after_agent_reply():
-    decide = langgraph_mas.make_decide(model=None)
-    state = {"messages": [HumanMessage("Q"), AIMessage("55358959.5", name="sales_analyst")]}
-    assert (await decide(state)).next == "FINISH"
-
-
-async def test_skeleton_respond_repeats_last_reply():
-    respond = langgraph_mas.make_respond(model=None)
-    update = await respond({"messages": [HumanMessage("Q"), AIMessage("55358959.5", name="sales_analyst")]})
-    [reply] = update["messages"]
-    assert isinstance(reply, AIMessage)
-    assert reply.content == "55358959.5"
-    assert reply.name is None  # це вже голос системи, а не агента
-
-
-def test_agent_prompt_names_agent_and_keeps_today_for_model_node():
-    prompt = langgraph_mas.agent_prompt("anomaly_detector")
-    assert "anomaly_detector" in prompt
-    assert "2026-12-18" in prompt.format(today="2026-12-18", detail="коротко")
+def analyst_then_finish() -> RouterModel:
+    return RouterModel(Route(next="sales_analyst", task="виручка 2026-Q1"), Route(next="FINISH"))
 
 
 @pytest.fixture
@@ -380,29 +165,11 @@ def fake_agents(monkeypatch):
     return built
 
 
-def test_build_system_gives_each_agent_only_its_tools(fake_agents):
-    langgraph_mas.build_system(model=None, tools=stub_tools())
-    assert len(fake_agents) == len(AGENTS)
-    for name, built in zip(AGENTS, fake_agents.values(), strict=True):
-        assert set(built["tools"]) == permissions.TOOL_PERMISSIONS[name]
-        assert name in built["prompt"]
-
-
-async def test_build_system_runs_question_through_analyst(fake_agents):
-    graph = langgraph_mas.build_system(model=None, tools=stub_tools())
-    result = await graph.ainvoke({"messages": [HumanMessage("Яка виручка?")], "detail": "short"})
-    analyst = fake_agents[AGENTS.index("sales_analyst")]["agent"]
-    others = [b["agent"] for i, b in fake_agents.items() if i != AGENTS.index("sales_analyst")]
-    assert len(analyst.inputs) == 1
-    assert all(agent.inputs == [] for agent in others)  # у скелеті працює лише аналітик
-    assert result["messages"][-1].content == analyst.answer
-
-
 @pytest.fixture
 def mas_console(monkeypatch, fake_agents):
     """Консоль без мережі: .env не читаємо, модель і сервер MCP — заглушки, input — за сценарієм."""
     monkeypatch.setattr(langgraph_mas, "load_dotenv", lambda *args, **kwargs: None)
-    monkeypatch.setattr(langgraph_mas, "ChatOpenAI", lambda **kwargs: None)
+    monkeypatch.setattr(langgraph_mas, "ChatOpenAI", lambda **kwargs: analyst_then_finish())
     monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
 
     async def fake_sales_tools():
@@ -417,17 +184,296 @@ def mas_console(monkeypatch, fake_agents):
     return type_lines
 
 
-async def test_main_prints_who_worked_and_the_answer(mas_console, fake_agents, capsys):
-    mas_console("Яка виручка?", "exit")
-    await langgraph_mas.main()
-    printed = capsys.readouterr().out
-    analyst = fake_agents[AGENTS.index("sales_analyst")]["agent"]
-    assert "· sales_analyst" in printed
-    assert analyst.answer in printed
+class TestRoute:
+    """Крок 3.2. Route і константи: модель не може вигадати агента."""
+
+    def test_route_accepts_every_agent_and_finish(self):
+        for name in (*AGENTS, "FINISH"):
+            assert Route(next=name).next == name
+
+    @pytest.mark.parametrize("name", ["supervisor", "Sales_Analyst", "export_dashboard", ""])
+    def test_route_rejects_unknown_target(self, name):
+        with pytest.raises(ValidationError):
+            Route(next=name)
+
+    def test_route_task_defaults_to_empty(self):
+        assert Route(next="FINISH").task == ""
+
+    def test_module_constants(self):
+        assert langgraph_mas.AGENTS == AGENTS
+        assert langgraph_mas.FINISH == "FINISH"
+        assert isinstance(langgraph_mas.MAX_HOPS, int) and langgraph_mas.MAX_HOPS > 0
 
 
-async def test_main_without_model_name_stops_before_dialogue(mas_console, monkeypatch):
-    monkeypatch.delenv("OPENAI_MODEL")
-    mas_console()
-    with pytest.raises(SystemExit, match="OPENAI_MODEL"):
+class TestBuildMasRoutes:
+    """Крок 3.2. Маршрути графа: supervisor → агент → supervisor → … → respond → END."""
+
+    async def test_finish_at_once_goes_straight_to_respond(self):
+        decide = Script(Route(next="FINISH"))
+        result, log = await run(decide)
+        assert log == [("respond", None)]
+        assert result["messages"][-1].content == "Фінальна відповідь"
+
+    async def test_simple_question_route(self):
+        # Маршрут 1 з плану: аналітик → ревʼюер → відповідь
+        decide = Script(
+            Route(next="sales_analyst", task="виручка за 2026-Q1"),
+            Route(next="report_reviewer", task="перевір числа"),
+            Route(next="FINISH"),
+        )
+        _, log = await run(decide)
+        assert log == [
+            ("sales_analyst", "виручка за 2026-Q1"),
+            ("report_reviewer", "перевір числа"),
+            ("respond", None),
+        ]
+
+    async def test_control_returns_to_supervisor_after_each_agent(self):
+        decide = Script(Route(next="data_loader"), Route(next="anomaly_detector"), Route(next="FINISH"))
+        await run(decide)
+        # Супервізора спитали тричі: на старті й після кожного з двох агентів
+        assert len(decide.seen) == 3
+        assert decide.seen[1]["messages"][-1].name == "data_loader"
+        assert decide.seen[2]["messages"][-1].name == "anomaly_detector"
+
+    async def test_conversation_keeps_all_replies_in_order(self):
+        decide = Script(Route(next="sales_analyst"), Route(next="report_reviewer"), Route(next="FINISH"))
+        result, _ = await run(decide)
+        contents = [m.content for m in result["messages"]]
+        assert contents == [
+            "Яка виручка за Q1 2026?",
+            "sales_analyst: готово",
+            "report_reviewer: готово",
+            "Фінальна відповідь",
+        ]
+
+    async def test_supervisor_does_not_add_messages_itself(self):
+        # Рішення супервізора — дані в стані (task), а не репліки в розмові
+        decide = Script(Route(next="sales_analyst", task="виручка"), Route(next="FINISH"))
+        result, _ = await run(decide)
+        assert len(result["messages"]) == 3
+
+
+class TestHopLimit:
+    """Крок 3.2. Ліміт передач MAX_HOPS: петля «супервізор ↔ агент» не нескінченна."""
+
+    async def test_hop_limit_stops_endless_loop(self):
+        decide = Always("sales_analyst")
+        result, log = await run(decide)
+        limit = langgraph_mas.MAX_HOPS
+        assert log.count(("sales_analyst", "ще раз")) == limit
+        assert log[-1] == ("respond", None)
+        # Після ліміту decide більше не питають: зайвий виклик моделі нічого не змінить
+        assert decide.calls == limit
+        assert result["hops"] == limit
+
+    async def test_hops_count_handoffs(self):
+        decide = Script(Route(next="data_loader"), Route(next="sales_analyst"), Route(next="FINISH"))
+        result, _ = await run(decide)
+        assert result["hops"] == 2
+
+    async def test_hops_start_from_input(self):
+        limit = langgraph_mas.MAX_HOPS
+        decide = Always("sales_analyst")
+        _, log = await run(decide, hops=limit - 1)
+        assert log.count(("sales_analyst", "ще раз")) == 1
+        assert decide.calls == 1
+
+
+class TestBuildMasChecks:
+    """Крок 3.2. Збирання графа: набір workers мусить точно збігатися з AGENTS."""
+
+    def test_missing_worker_raises(self):
+        log: list = []
+        workers = make_workers(log)
+        del workers["anomaly_detector"]
+        with pytest.raises(ValueError, match="anomaly_detector"):
+            langgraph_mas.build_mas(Script(), workers, make_respond(log))
+
+    def test_extra_worker_raises(self):
+        log: list = []
+        workers = make_workers(log)
+        workers["export_bot"] = workers["data_loader"]
+        with pytest.raises(ValueError, match="export_bot"):
+            langgraph_mas.build_mas(Script(), workers, make_respond(log))
+
+
+class TestMakeWorker:
+    """Крок 3.3а. make_worker: підграф build_agent як вузол-агент.
+
+    make_worker(name, agent) -> async (state) -> dict, де agent — скомпільований підграф (має ainvoke).
+    Вхід агента: {"messages": [останнє HumanMessage розмови, HumanMessage(task, name="supervisor")],
+                  "detail": detail зі стану або prompts.DEFAULT_DETAIL}. Порожнє чи відсутнє task —
+                  лише питання користувача. Відповіді інших агентів агент не бачить.
+    Вихід: {"messages": [AIMessage(content фінальної відповіді підграфа, name=name)]} — і нічого більше:
+           виклики інструментів лишаються всередині підграфа, task і hops вузол не змінює.
+    """
+
+    async def test_worker_sees_last_question_and_task(self):
+        agent = FakeAgent()
+        node = langgraph_mas.make_worker("sales_analyst", agent)
+        await node({"messages": conversation(), "task": "виручка Київ 2026-Q1", "detail": "short"})
+        sent = agent.inputs[0]["messages"]
+        assert len(sent) == 2
+        assert isinstance(sent[0], HumanMessage) and sent[0].content == "А в Києві?"
+        assert isinstance(sent[1], HumanMessage)
+        assert sent[1].content == "виручка Київ 2026-Q1"
+        assert sent[1].name == "supervisor"
+
+    @pytest.mark.parametrize("extra", [{"task": ""}, {}])
+    async def test_worker_without_task_gets_only_question(self, extra):
+        agent = FakeAgent()
+        node = langgraph_mas.make_worker("data_loader", agent)
+        await node({"messages": conversation(), "detail": "short", **extra})
+        sent = agent.inputs[0]["messages"]
+        assert [m.content for m in sent] == ["А в Києві?"]
+
+    async def test_worker_passes_detail_from_state(self):
+        agent = FakeAgent()
+        node = langgraph_mas.make_worker("sales_analyst", agent)
+        await node({"messages": conversation(), "task": "x", "detail": "detailed"})
+        assert agent.inputs[0]["detail"] == "detailed"
+
+    async def test_worker_without_detail_uses_default(self):
+        agent = FakeAgent()
+        node = langgraph_mas.make_worker("sales_analyst", agent)
+        await node({"messages": conversation(), "task": "x"})
+        assert agent.inputs[0]["detail"] == prompts.DEFAULT_DETAIL
+
+    async def test_worker_returns_only_final_reply_with_its_name(self):
+        node = langgraph_mas.make_worker("anomaly_detector", FakeAgent("Аномалій немає"))
+        update = await node({"messages": conversation(), "task": "x", "detail": "short"})
+        assert set(update) == {"messages"}  # task і hops вузол агента не чіпає
+        [reply] = update["messages"]
+        assert isinstance(reply, AIMessage)
+        assert reply.content == "Аномалій немає"
+        assert reply.name == "anomaly_detector"
+        assert not reply.tool_calls
+
+    async def test_workers_in_graph_do_not_see_each_other(self):
+        agents = {name: FakeAgent(f"{name}: числа") for name in AGENTS}
+        workers = {name: langgraph_mas.make_worker(name, agent) for name, agent in agents.items()}
+        decide = Script(
+            Route(next="data_loader", task="завантаж Q1"),
+            Route(next="sales_analyst", task="виручка Q1"),
+            Route(next="FINISH"),
+        )
+        graph = langgraph_mas.build_mas(decide, workers, make_respond([]))
+        result = await graph.ainvoke({"messages": [HumanMessage("Яка виручка за Q1 2026?")], "detail": "short"})
+
+        seen = [m.content for m in agents["sales_analyst"].inputs[0]["messages"]]
+        assert seen == ["Яка виручка за Q1 2026?", "виручка Q1"]
+        # У спільній розмові — питання, по одній репліці від кожного агента й фінальна відповідь.
+        assert [type(m).__name__ for m in result["messages"]] == [
+            "HumanMessage",
+            "AIMessage",
+            "AIMessage",
+            "AIMessage",
+        ]
+        assert [m.name for m in result["messages"][1:3]] == ["data_loader", "sales_analyst"]
+
+
+class TestMakeDecide:
+    """Крок 3.3б. make_decide і промпт супервізора: мозок, що обирає агента.
+
+    make_decide(model) -> async (state) -> Route.
+    - model.with_structured_output(Route) — один раз, під час make_decide, а не на кожному рішенні.
+    - Запит до моделі: [SystemMessage(prompts.SUPERVISOR_PROMPT з {today} = config.today() в ISO),
+      *уся розмова state["messages"]] — супервізор, на відміну від агентів, бачить усе.
+    - Повертає Route моделі як є: перевіряти й переходити — справа вузла supervisor.
+    """
+
+    def test_supervisor_prompt_names_every_agent_and_finish(self):
+        for name in (*AGENTS, "FINISH"):
+            assert name in prompts.SUPERVISOR_PROMPT
+
+    def test_supervisor_prompt_needs_only_today(self):
+        # Інших плейсхолдерів немає: format лише з today не впаде.
+        assert "2026-12-18" in prompts.SUPERVISOR_PROMPT.format(today="2026-12-18")
+
+    def test_decide_asks_model_for_route_once(self):
+        model = RouterModel(Route(next="data_loader"), Route(next="FINISH"))
+        langgraph_mas.make_decide(model)
+        assert model.schemas == [Route]
+
+    async def test_decide_does_not_rebuild_router_on_each_call(self):
+        model = RouterModel(Route(next="data_loader"), Route(next="FINISH"))
+        decide = langgraph_mas.make_decide(model)
+        await decide({"messages": [HumanMessage("Q")]})
+        await decide({"messages": [HumanMessage("Q")]})
+        assert len(model.schemas) == 1
+
+    async def test_decide_sends_supervisor_prompt_then_whole_conversation(self, monkeypatch):
+        monkeypatch.setattr(config, "today", lambda: date(2026, 12, 18))
+        model = RouterModel(Route(next="sales_analyst", task="виручка Київ 2026-Q1"))
+        decide = langgraph_mas.make_decide(model)
+        await decide({"messages": conversation(), "detail": "short"})
+        [request] = model.requests
+        assert isinstance(request[0], SystemMessage)
+        assert request[0].content == prompts.SUPERVISOR_PROMPT.format(today="2026-12-18")
+        assert request[1:] == conversation()
+
+    async def test_decide_returns_model_route_as_is(self):
+        route = Route(next="anomaly_detector", task="аномалії виручки 2026-Q1")
+        decide = langgraph_mas.make_decide(RouterModel(route))
+        assert await decide({"messages": [HumanMessage("Q")]}) == route
+
+
+class TestMakeRespond:
+    """Крок 3.3б (⏳ заглушка). make_respond: AIMessage з текстом останньої репліки, без імені."""
+
+    async def test_skeleton_respond_repeats_last_reply(self):
+        respond = langgraph_mas.make_respond(model=None)
+        update = await respond({"messages": [HumanMessage("Q"), AIMessage("55358959.5", name="sales_analyst")]})
+        [reply] = update["messages"]
+        assert isinstance(reply, AIMessage)
+        assert reply.content == "55358959.5"
+        assert reply.name is None  # це вже голос системи, а не агента
+
+
+class TestAgentPrompt:
+    """Крок 3.3в (⏳ заглушка). agent_prompt: називає агента й лишає {today} для вузла моделі кроку 2."""
+
+    def test_agent_prompt_names_agent_and_keeps_today_for_model_node(self):
+        prompt = langgraph_mas.agent_prompt("anomaly_detector")
+        assert "anomaly_detector" in prompt
+        assert "2026-12-18" in prompt.format(today="2026-12-18", detail="коротко")
+
+
+class TestBuildSystem:
+    """Крок 3.3. build_system: build_agent(model, tools_for(name, tools), agent_prompt(name)) для
+    кожного агента, make_worker, make_decide, make_respond, build_mas."""
+
+    def test_build_system_gives_each_agent_only_its_tools(self, fake_agents):
+        langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())
+        assert len(fake_agents) == len(AGENTS)
+        for name, built in zip(AGENTS, fake_agents.values(), strict=True):
+            assert set(built["tools"]) == permissions.TOOL_PERMISSIONS[name]
+            assert name in built["prompt"]
+
+    async def test_build_system_runs_question_through_analyst(self, fake_agents):
+        graph = langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())
+        result = await graph.ainvoke({"messages": [HumanMessage("Яка виручка?")], "detail": "short"})
+        analyst = fake_agents[AGENTS.index("sales_analyst")]["agent"]
+        others = [b["agent"] for i, b in fake_agents.items() if i != AGENTS.index("sales_analyst")]
+        assert len(analyst.inputs) == 1
+        assert all(agent.inputs == [] for agent in others)  # супервізор кликав лише аналітика
+        assert result["messages"][-1].content == analyst.answer
+
+
+class TestMain:
+    """Крок 3.3. main: консольний діалог, як на кроці 2; друкує, які агенти працювали, і відповідь."""
+
+    async def test_main_prints_who_worked_and_the_answer(self, mas_console, fake_agents, capsys):
+        mas_console("Яка виручка?", "exit")
         await langgraph_mas.main()
+        printed = capsys.readouterr().out
+        analyst = fake_agents[AGENTS.index("sales_analyst")]["agent"]
+        assert "· sales_analyst" in printed
+        assert analyst.answer in printed
+
+    async def test_main_without_model_name_stops_before_dialogue(self, mas_console, monkeypatch):
+        monkeypatch.delenv("OPENAI_MODEL")
+        mas_console()
+        with pytest.raises(SystemExit, match="OPENAI_MODEL"):
+            await langgraph_mas.main()

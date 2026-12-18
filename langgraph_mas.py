@@ -18,7 +18,7 @@ decide, workers і respond передаються ззовні. У тестах 
     supervisor(state, decide)                   ✅ 3.2   вузол «кого кликати далі»
     make_worker(name, agent)                    ✅ 3.3а  підграф агента → вузол
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
-    make_decide(model)                          ⏳ 3.3б  мозок супервізора (модель → Route)
+    make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
     make_respond(model)                         ⏳ 3.3б  фінальна відповідь користувачу
     build_system(model, tools)                  ✅ 3.3   збирає все разом; ⏳ 3.3в — промпти агентів
     main()                                      ✅ 3.3   чат у консолі, як на кроці 2
@@ -40,7 +40,7 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
@@ -48,6 +48,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel
 
+import config
 import prompts
 from langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
 from permissions import tools_for
@@ -192,17 +193,18 @@ def build_mas(decide: Decide, workers: dict[str, Node], respond: Node):
 def make_decide(model: BaseChatModel) -> Decide:
     """Мозок супервізора: прочитати розмову й вирішити, кого кликати далі.
 
-    ⏳ ЗАГЛУШКА, наповнить крок 3.3б: model.with_structured_output(Route) і промпт супервізора.
-    Зараз модель не викликається: нове питання користувача — до sales_analyst, після його
-    відповіді — FINISH. Так у скелеті працює рівно один агент, і шлях видно від початку до кінця.
+    Модель повертає не текст, а Route: Literal у схемі не дає їй вигадати агента. Перевіряти
+    рішення й робити перехід — справа вузла supervisor, тут лише питаємо модель.
     """
+    # Обгортку зі схемою будуємо раз на всю систему, а не на кожне рішення, — як bind_tools у build_agent.
+    router = model.with_structured_output(Route)
 
     async def decide(state: MasState) -> Route:
-        # Остання репліка — питання користувача: ще ніхто не працював, кличемо аналітика.
-        last = state["messages"][-1]
-        if isinstance(last, HumanMessage):
-            return Route(next="sales_analyst", task=last.content)
-        return Route(next=FINISH)
+        # Дату беремо на кожному виклику: процес може жити довше доби.
+        prompt = prompts.SUPERVISOR_PROMPT.format(today=config.today().isoformat())
+        # Супервізор, на відміну від агентів, бачить усю розмову: інакше не знав би, хто вже працював.
+        request = [SystemMessage(prompt), *state["messages"]]
+        return await router.ainvoke(request)
 
     return decide
 
@@ -243,8 +245,8 @@ def build_system(model: BaseChatModel, tools: list[BaseTool]) -> Runnable:
     workers = {}
     for name in AGENTS:
         # Підграф кроку 2: модель + лише дозволені агенту інструменти + його промпт.
-        # Увага: report_reviewer отримує export_dashboard; ворота HITL перед ним додає крок 5.
-        # Доти заглушка make_decide до ревʼюера не кличе.
+        # Увага: report_reviewer отримує export_dashboard, а ворота HITL перед ним додає лише крок 5.
+        # Доти від експорту без згоди стримує тільки промпт супервізора («лише на явне прохання»).
         agent = build_agent(model, tools_for(name, tools), agent_prompt(name))
         workers[name] = make_worker(name, agent)
     return build_mas(make_decide(model), workers, make_respond(model))
