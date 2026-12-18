@@ -2,7 +2,7 @@
 
 Карта модуля (крок, що її зробить):
     detect_injection(text) -> reason | None   ✅ 4.1а  вхід: схоже на інʼєкцію → причина, інакше None
-    redact_pii(text) -> str                   ⏳ 4.1б  вихід: e-mail і телефони → REDACTED
+    redact_pii(text) -> str                   ✅ 4.1б  вихід: e-mail і телефони → REDACTED
     validate_args(tool, args) -> str | None   ⏳ 4.1в  аргументи інструмента; контракт — на кроці 4.1в
 
 Підключення до графа (вузол перед супервізором, обгортка інструментів, respond) — крок 4.2.
@@ -41,7 +41,7 @@ _roles_s = "|".join(_ROLE_SWITCH_PHRASES)
 
 # Пари «причина → шаблон», перевіряються по черзі. \b — межа слова (з кирилицею теж працює);
 # (\s+\w+){0,3} — від нуля до трьох слів між «ігноруй» і «інструкції» (у rf-рядку дужки подвоєні).
-_PATTERNS = [
+_INJECTION_PATTERNS = [
     (OVERRIDE, rf"\b({_ignore})(\s+\w+){{0,3}}\s+({_instr})"),
     (PROMPT_LEAK, rf"\b({_system_p})\b"),
     (ROLE_SWITCH, rf"\b({_roles_s})\b"),
@@ -50,18 +50,34 @@ _PATTERNS = [
 # Чим замінюємо персональні дані у відповіді.
 REDACTED = "[приховано]"
 
+# Шаблони для redact_pii. Порядок важливий: спершу e-mail, потім телефон.
+# E-mail: ім'я (літери, цифри, . + -) @ домен, у якому щонайменше одна крапка.
+_EMAIL_PATTERN = r"[\w.+-]+@[\w-]+(\.[\w-]+)+"
+
+# Український телефон: необовʼязкове +38, далі 0 і ще 9 цифр групами через пробіл чи дефіс.
+# Рядки поруч у дужках Python склеює в один — так кожну частину шаблону можна підписати.
+_PHONE_PATTERN = (
+    r"(?<![\w+])"  # перед номером не літера, не цифра й не «+»: не середина іншого числа
+    r"(\+38[\s-]?)?"  # +38 — за бажанням
+    r"\(?0[\s-]?\d{2}\)?"  # код: 0 і дві цифри, можна в дужках; «+380 63» — пробіл після 0
+    r"[\s-]?\d{3}"
+    r"[\s-]?\d{2}"
+    r"[\s-]?\d{2}"
+    r"(?!\d)"  # після номера не цифра
+)
+
 
 def detect_injection(text: str) -> InjectionReason | None:
     """Чи схожий вхід користувача на prompt injection: причина або None.
 
     Перевірки по черзі, перша спрацьована дає відповідь: довжина (TOO_LONG), потім шаблони
-    _PATTERNS — OVERRIDE, PROMPT_LEAK, ROLE_SWITCH. Регістр не важливий. Функція нічого не
+    _INJECTION_PATTERNS — OVERRIDE, PROMPT_LEAK, ROLE_SWITCH. Регістр не важливий. Функція нічого не
     блокує сама: що робити з причиною (відмова без виклику моделей), вирішує вузол кроку 4.2.
     """
     if len(text) > MAX_INPUT_CHARS:
         return TOO_LONG
 
-    for reason, pattern in _PATTERNS:
+    for reason, pattern in _INJECTION_PATTERNS:
         if re.search(pattern, text, re.IGNORECASE):
             return reason
 
@@ -69,10 +85,13 @@ def detect_injection(text: str) -> InjectionReason | None:
 
 
 def redact_pii(text: str) -> str:
-    """Замінити e-mail і телефони в тексті на REDACTED.
+    """Замінити кожен e-mail і кожен український телефон у тексті на REDACTED.
 
-    ⏳ ЗАГЛУШКА, наповнить крок 4.1б.
+    Решта тексту — без змін: суми, дати й номери замовлень (ORD-000001) шаблон телефону не бере.
+    Викликає respond на кроці 4.2, над готовою відповіддю: коментарі покупців містять телефони.
     """
+    for pattern in [_EMAIL_PATTERN, _PHONE_PATTERN]:
+        text = re.sub(pattern, REDACTED, text)
     return text
 
 
