@@ -20,10 +20,11 @@ workers не збігаються з AGENTS (бракує чи зайвий) —
 from __future__ import annotations
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
 
 import langgraph_mas
+import prompts
 from langgraph_mas import Route
 
 AGENTS = ("data_loader", "sales_analyst", "anomaly_detector", "report_reviewer")
@@ -205,3 +206,114 @@ def test_extra_worker_raises():
     workers["export_bot"] = workers["data_loader"]
     with pytest.raises(ValueError, match="export_bot"):
         langgraph_mas.build_mas(Script(), workers, make_respond(log))
+
+
+# make_worker: підграф build_agent як вузол-агент (крок 3.3а)
+#
+# make_worker(name, agent) -> async (state) -> dict, де agent — скомпільований підграф (має ainvoke).
+# Вхід агента: {"messages": [останнє HumanMessage розмови, HumanMessage(task, name="supervisor")],
+#               "detail": detail зі стану або prompts.DEFAULT_DETAIL}. Порожнє чи відсутнє task —
+#               лише питання користувача. Відповіді інших агентів агент не бачить.
+# Вихід: {"messages": [AIMessage(content фінальної відповіді підграфа, name=name)]} — і нічого більше:
+#        виклики інструментів лишаються всередині підграфа, task і hops вузол не змінює.
+
+
+class FakeAgent:
+    """Підграф-заглушка: запамʼятовує вхід і відповідає з «внутрішньою кухнею» інструментів."""
+
+    def __init__(self, answer: str = "Київ: 18828426.5"):
+        self.answer = answer
+        self.inputs: list[dict] = []
+
+    async def ainvoke(self, payload: dict) -> dict:
+        self.inputs.append(payload)
+        call = {"name": "calculate_kpis", "args": {"period": "2026-Q1"}, "id": "call_1"}
+        return {
+            "messages": [
+                *payload["messages"],
+                AIMessage("", tool_calls=[call]),
+                ToolMessage('{"total": 55358959.5}', tool_call_id="call_1"),
+                AIMessage(self.answer),
+            ],
+            "detail": payload["detail"],
+        }
+
+
+def conversation():
+    """Розмова з двома питаннями й відповідями агентів між ними."""
+    return [
+        HumanMessage("Яка виручка за Q1 2026?"),
+        AIMessage("sales_analyst: 55358959.5", name="sales_analyst"),
+        AIMessage("Виручка 55,4 млн."),
+        HumanMessage("А в Києві?"),
+        AIMessage("data_loader: готово", name="data_loader"),
+    ]
+
+
+async def test_worker_sees_last_question_and_task():
+    agent = FakeAgent()
+    node = langgraph_mas.make_worker("sales_analyst", agent)
+    await node({"messages": conversation(), "task": "виручка Київ 2026-Q1", "detail": "short"})
+    sent = agent.inputs[0]["messages"]
+    assert len(sent) == 2
+    assert isinstance(sent[0], HumanMessage) and sent[0].content == "А в Києві?"
+    assert isinstance(sent[1], HumanMessage)
+    assert sent[1].content == "виручка Київ 2026-Q1"
+    assert sent[1].name == "supervisor"
+
+
+@pytest.mark.parametrize("extra", [{"task": ""}, {}])
+async def test_worker_without_task_gets_only_question(extra):
+    agent = FakeAgent()
+    node = langgraph_mas.make_worker("data_loader", agent)
+    await node({"messages": conversation(), "detail": "short", **extra})
+    sent = agent.inputs[0]["messages"]
+    assert [m.content for m in sent] == ["А в Києві?"]
+
+
+async def test_worker_passes_detail_from_state():
+    agent = FakeAgent()
+    node = langgraph_mas.make_worker("sales_analyst", agent)
+    await node({"messages": conversation(), "task": "x", "detail": "detailed"})
+    assert agent.inputs[0]["detail"] == "detailed"
+
+
+async def test_worker_without_detail_uses_default():
+    agent = FakeAgent()
+    node = langgraph_mas.make_worker("sales_analyst", agent)
+    await node({"messages": conversation(), "task": "x"})
+    assert agent.inputs[0]["detail"] == prompts.DEFAULT_DETAIL
+
+
+async def test_worker_returns_only_final_reply_with_its_name():
+    node = langgraph_mas.make_worker("anomaly_detector", FakeAgent("Аномалій немає"))
+    update = await node({"messages": conversation(), "task": "x", "detail": "short"})
+    assert set(update) == {"messages"}  # task і hops вузол агента не чіпає
+    [reply] = update["messages"]
+    assert isinstance(reply, AIMessage)
+    assert reply.content == "Аномалій немає"
+    assert reply.name == "anomaly_detector"
+    assert not reply.tool_calls
+
+
+async def test_workers_in_graph_do_not_see_each_other():
+    agents = {name: FakeAgent(f"{name}: числа") for name in AGENTS}
+    workers = {name: langgraph_mas.make_worker(name, agent) for name, agent in agents.items()}
+    decide = Script(
+        Route(next="data_loader", task="завантаж Q1"),
+        Route(next="sales_analyst", task="виручка Q1"),
+        Route(next="FINISH"),
+    )
+    graph = langgraph_mas.build_mas(decide, workers, make_respond([]))
+    result = await graph.ainvoke({"messages": [HumanMessage("Яка виручка за Q1 2026?")], "detail": "short"})
+
+    seen = [m.content for m in agents["sales_analyst"].inputs[0]["messages"]]
+    assert seen == ["Яка виручка за Q1 2026?", "виручка Q1"]
+    # У спільній розмові — питання, по одній репліці від кожного агента й фінальна відповідь.
+    assert [type(m).__name__ for m in result["messages"]] == [
+        "HumanMessage",
+        "AIMessage",
+        "AIMessage",
+        "AIMessage",
+    ]
+    assert [m.name for m in result["messages"][1:3]] == ["data_loader", "sales_analyst"]

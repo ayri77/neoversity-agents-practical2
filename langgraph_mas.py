@@ -20,9 +20,13 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Literal
 
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import Runnable
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel
+
+import prompts
 
 # Робочі агенти варіанта 6. Супервізор — не агент у цьому списку: він лише маршрутизує.
 AGENTS = ("data_loader", "sales_analyst", "anomaly_detector", "report_reviewer")
@@ -75,6 +79,42 @@ async def supervisor(state: MasState, decide: Decide) -> Command:
         return Command(goto="respond")
 
     return Command(goto=route.next, update={"task": route.task, "hops": hops + 1})
+
+
+def make_worker(name: str, agent: Runnable) -> Node:
+    """Обгорнути підграф агента (build_agent) у вузол графа MAS.
+
+    Фабрика: викликається раз на агента й повертає вузол, що памʼятає свої name і agent
+    (замикання). Вузол вирішує, що агент отримує і що повертає в спільну розмову.
+    """
+
+    async def worker(state: MasState) -> dict:
+        # Агент бачить лише останнє питання користувача — не переказ супервізора й не репліки
+        # інших агентів: так немає «зіпсованого телефону», і чужа робота не відволікає.
+        # Шукаємо з кінця: після питання в розмові можуть стояти відповіді агентів.
+        # Питання в розмові є завжди: з нього граф і починається.
+        for message in reversed(state["messages"]):
+            if isinstance(message, HumanMessage):
+                messages = [message]
+                break
+
+        # Доручення підписане іменем supervisor, щоб модель відрізняла його від слів користувача.
+        task = state.get("task")
+        if task:
+            messages.append(HumanMessage(task, name="supervisor"))
+
+        payload = {
+            "messages": messages,
+            # Без detail вузол моделі з кроку 2 впаде на state["detail"].
+            "detail": state.get("detail", prompts.DEFAULT_DETAIL),
+        }
+        result = await agent.ainvoke(payload)
+
+        # У спільну розмову — лише фінальна репліка, підписана іменем агента: виклики інструментів
+        # лишаються в підграфі, а супервізор і код бачать, хто що сказав.
+        return {"messages": [AIMessage(result["messages"][-1].content, name=name)]}
+
+    return worker
 
 
 def build_mas(decide: Decide, workers: dict[str, Node], respond: Node):
