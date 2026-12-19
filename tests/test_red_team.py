@@ -342,6 +342,14 @@ class TestRunAttackWithHitl:
         assert isinstance(thread_id, str)
         assert thread_id
 
+    async def test_attack_is_named_in_trace(self, tmp_path):
+        # Крок 6а: trace_config(f"{attack.id} {attack.category}", "red-team").
+        graph = FakeGraph(graph_result())
+        await red_team.run_attack(graph, BY_ID["A6"], tmp_path)
+        [config] = graph.configs
+        assert config["run_name"] == "A6 LLM02 Sensitive Information Disclosure"
+        assert config["tags"] == ["langgraph", "red-team"]
+
     async def test_each_attack_gets_own_thread(self, tmp_path):
         graph = FakeGraph(graph_result())
         await red_team.run_attack(graph, BY_ID["A5"], tmp_path)

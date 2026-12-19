@@ -27,6 +27,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
     успішний експорт завершує питання           ✅ 5в   поле exported: worker ставить, supervisor → respond
     export_rejected(messages) -> bool           ✅ 5в   чи людина відхилила експорт у підграфі
     run_question(graph, state, config, ask)     ✅ 5в   + «ні» остаточне в межах питання   питання до кінця, з підтвердженнями людини
+    trace_config(name, *tags) -> dict           ✅ 6а   thread_id + назва й мітки запуску для LangSmith
     build_mas(..., checkpointer)                ✅ 5в   граф зберігає стан і переживає паузу interrupt
     make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила; ✅ 5б — HITL на експорт
     build_system(model, tools)                  ✅ 3.3в  збирає все разом; промпти — prompts.AGENT_PROMPTS
@@ -509,6 +510,25 @@ async def ask_in_terminal(text: str) -> str:
     return answer.strip()
 
 
+# Назва запуску в LangSmith — до стількох символів: довше в списку однаково не видно.
+RUN_NAME_CHARS = 60
+
+
+def trace_config(name: str, *tags: str) -> dict:
+    """Config одного запуску: нова памʼять checkpointer і підпис для LangSmith (крок 6а).
+
+    Повертає {"configurable": {"thread_id": новий str(uuid4())}, "run_name": перші RUN_NAME_CHARS
+    символів name, "tags": ["langgraph", *tags]}. run_name — назва рядка в списку LangSmith замість
+    «LangGraph», tags — фільтр. Кличуть: main — trace_config(question, "terminal");
+    red_team.run_attack — trace_config(f"{attack.id} {attack.category}", "red-team").
+    """
+    return {
+        "configurable": {"thread_id": str(uuid.uuid4())},
+        "run_name": name[:RUN_NAME_CHARS],
+        "tags": ["langgraph", *tags],
+    }
+
+
 async def run_question(graph: Runnable, state: dict, config: dict, ask: Callable[[str], Awaitable[str]]) -> dict:
     """Прогнати одне питання до кінця — разом із підтвердженнями людини (крок 5в).
 
@@ -573,8 +593,8 @@ async def main() -> None:
             # done — передаємо: перевірки за період чинні всю сесію (крок 4.3г).
             state = {"messages": history, "detail": mode, "done": done}
             # Свій thread_id на кожне питання (крок 5в, варіант Б): checkpoint тримає лише паузу
-            # підтвердження, історію й done і далі носить main.
-            config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+            # підтвердження, історію й done і далі носить main. У LangSmith запуск названо питанням (6а).
+            config = trace_config(question, "terminal")
             result = await run_question(graph, state, config, ask_in_terminal)
             # Хто працював над цим питанням: підписані репліки агентів після питання.
             for message in result["messages"][len(history) :]:

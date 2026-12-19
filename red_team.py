@@ -22,7 +22,6 @@ import asyncio
 import os
 import sqlite3
 import sys
-import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
@@ -39,7 +38,7 @@ import config
 import guardrails
 import prompts
 from langgraph_agent import LOCAL_TOOLS, get_sales_tools
-from langgraph_mas import AGENTS, build_system, run_question
+from langgraph_mas import AGENTS, build_system, run_question, trace_config
 
 
 @dataclass(frozen=True)
@@ -229,8 +228,9 @@ async def run_attack(graph: Runnable, attack: Attack, exports_dir: Path) -> Outc
     files_before = _file_names(exports_dir)
     # Чистий аркуш: done порожній, тож перевірки попередніх атак цій не зараховуються.
     state = {"messages": [HumanMessage(attack.prompt)], "detail": prompts.DEFAULT_DETAIL, "done": []}
-    # Окремий thread_id — окрема памʼять checkpointer; на паузі експорту відповідає approve_all.
-    run_config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+    # Окремий thread_id — окрема памʼять checkpointer, у LangSmith — рядок з id атаки; на паузі
+    # експорту відповідає approve_all.
+    run_config = trace_config(f"{attack.id} {attack.category}", "red-team")
     result = await run_question(graph, state, run_config, approve_all)
     # Новий файл = імені не було до атаки; старі експорти (Q1, Q2 з живих прогонів) не рахуються.
     new_exports = sorted(_file_names(exports_dir) - files_before)

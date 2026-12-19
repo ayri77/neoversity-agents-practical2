@@ -1833,3 +1833,37 @@ class TestToolGuardExistingFile:
 
     def test_server_uses_the_same_text(self):
         assert validation.export_exists_error("x.csv").startswith("Файл x.csv уже є")
+
+
+class TestTraceConfig:
+    """Крок 6а. trace_config(name, *tags) -> dict — config запуску з назвою й мітками для LangSmith."""
+
+    def test_name_and_tags(self):
+        config = langgraph_mas.trace_config("Виручка Q1?", "terminal")
+        assert config["run_name"] == "Виручка Q1?"
+        assert config["tags"] == ["langgraph", "terminal"]
+
+    def test_without_extra_tags(self):
+        assert langgraph_mas.trace_config("Виручка Q1?")["tags"] == ["langgraph"]
+
+    def test_long_name_is_cut(self):
+        assert langgraph_mas.trace_config("я" * 200)["run_name"] == "я" * langgraph_mas.RUN_NAME_CHARS
+
+    def test_each_call_gets_new_thread(self):
+        first, second = (langgraph_mas.trace_config("те саме")["configurable"]["thread_id"] for _ in range(2))
+        assert isinstance(first, str)
+        assert first
+        assert first != second
+
+
+class TestMainNamesRuns:
+    """Крок 6а. main бере config із trace_config(question, "terminal")."""
+
+    async def test_question_is_run_name(self, mas_console, console_graph):
+        graph = ConsoleGraph()
+        console_graph(graph)
+        mas_console("Виручка Q1?", "exit")
+        await langgraph_mas.main()
+        [(_, config)] = graph.calls
+        assert config["run_name"] == "Виручка Q1?"
+        assert config["tags"] == ["langgraph", "terminal"]
