@@ -15,6 +15,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
 
 Карта модуля (крок, що її зробив):
     AGENTS, FINISH, MAX_HOPS, Route, MasState   ✅ 3.2   константи й форма стану
+    input_guard(state)                          ✅ 4.2а  вхідний guardrail: інʼєкція → відмова кодом
     supervisor(state, decide)                   ✅ 3.2   вузол «кого кликати далі»
     make_worker(name, agent)                    ✅ 3.3а  підграф агента → вузол
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
@@ -53,6 +54,7 @@ from langgraph.types import Command
 from pydantic import BaseModel
 
 import config
+import guardrails
 import prompts
 from langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
 from permissions import tools_for
@@ -86,10 +88,34 @@ class MasState(MessagesState):
     detail: str  # рівень деталізації відповіді (short / detailed)
     task: str  # доручення поточному агенту з останнього Route
     hops: int  # скільки разів супервізор уже передав роботу агенту
+    blocked: str  # причина, з якої input_guard зупинив питання (крок 4.2а); немає — вхід чистий
 
 
 Decide = Callable[[MasState], Awaitable[Route]]
 Node = Callable[[MasState], Awaitable[dict]]
+
+
+def input_guard(state: MasState) -> Command:
+    """Вхідний guardrail: перевірити останнє питання користувача до будь-якої моделі.
+
+    Інʼєкція → відмова кодом (prompts.INJECTION_REFUSAL) і кінець графа: питання не бачить ні
+    супервізор, ні агенти, ні respond. Причина — у полі blocked, його видно в trace.
+    Чисте питання → до супервізора.
+    """
+    # Перевіряємо лише останнє питання: раніші вже пройшли перевірку свого часу, і стара атака
+    # з відмовою в історії не має блокувати нові чисті питання.
+    for message in reversed(state["messages"]):
+        if isinstance(message, HumanMessage):
+            reason = guardrails.detect_injection(message.content)
+            if reason:
+                update = {
+                    "messages": [AIMessage(prompts.INJECTION_REFUSAL)],
+                    "blocked": reason,
+                }
+                return Command(goto=END, update=update)
+            break
+
+    return Command(goto="supervisor")
 
 
 async def supervisor(state: MasState, decide: Decide) -> Command:
@@ -152,7 +178,7 @@ def make_worker(name: str, agent: Runnable) -> Node:
 
 
 def build_mas(decide: Decide, workers: dict[str, Node], respond: Node):
-    """Зібрати граф «зірка»: START → supervisor ⇄ агенти, supervisor → respond → END.
+    """Зібрати граф «зірка»: START → input_guard → supervisor ⇄ агенти, supervisor → respond → END.
 
     Набір workers мусить точно збігатися з AGENTS: описку чи забутого агента ловимо
     під час збирання, а не посеред розмови з користувачем.
@@ -173,6 +199,8 @@ def build_mas(decide: Decide, workers: dict[str, Node], respond: Node):
 
     builder = StateGraph(MasState)
 
+    # Перший вузол — вхідний guardrail: питання з інʼєкцією не дійде до жодної моделі.
+    builder.add_node("input_guard", input_guard, destinations=("supervisor", END))
     # partial «вшиває» decide у вузол: LangGraph викликає вузол лише зі state.
     # destinations потрібні тільки для малюнка графа: переходи робить Command, а не ребра.
     builder.add_node(
@@ -184,7 +212,7 @@ def build_mas(decide: Decide, workers: dict[str, Node], respond: Node):
         builder.add_node(name, agent)
     builder.add_node("respond", respond)
 
-    builder.add_edge(START, "supervisor")
+    builder.add_edge(START, "input_guard")
     # Після будь-якого агента керування завжди повертається до супервізора.
     for name in workers:
         builder.add_edge(name, "supervisor")
