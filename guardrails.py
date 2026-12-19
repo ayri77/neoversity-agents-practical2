@@ -6,7 +6,8 @@
     validate_args(tool, args) -> str | None   ✅ 4.1в  аргументи інструмента → помилка, інакше None
     check_tool_call(agent, tool, args)        ✅ 4.2б  allowlist агента + validate_args → помилка, інакше None
 
-Підключення до графа (вузол перед супервізором, обгортка інструментів, respond) — крок 4.2.
+Де працюють у графі (крок 4.2, langgraph_mas.py): detect_injection — вузол input_guard перед
+супервізором; check_tool_call — make_tool_guard перед кожним інструментом; redact_pii — у respond.
 """
 
 from __future__ import annotations

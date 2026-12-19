@@ -20,7 +20,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
     make_worker(name, agent)                    ✅ 3.3а  підграф агента → вузол
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
-    make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу
+    make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
     make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента
     build_system(model, tools)                  ✅ 3.3в  збирає все разом; промпти — prompts.AGENT_PROMPTS
     main()                                      ✅ 3.3   чат у консолі, як на кроці 2
@@ -297,8 +297,12 @@ def make_respond(agent: Runnable) -> Node:
         }
         result = await agent.ainvoke(payload)
 
+        # Вихідний guardrail (крок 4.2г): у коментарях покупців є телефони, модель може їх переказати.
+        # Маскуємо лише те, що бачить людина: репліки агентів у стані — дані для trace, їх не чіпаємо.
+        answer = guardrails.redact_pii(result["messages"][-1].content)
+
         # Без імені: це вже голос системи, а не агента. Виклики format_numbers лишаються в підграфі.
-        return {"messages": [AIMessage(result["messages"][-1].content)]}
+        return {"messages": [AIMessage(answer)]}
 
     return respond
 

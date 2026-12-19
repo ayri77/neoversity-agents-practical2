@@ -33,6 +33,7 @@ import guardrails
 import langgraph_mas
 import permissions
 import prompts
+from guardrails import REDACTED
 from langgraph_mas import Route
 
 # ================================ Помічники ================================
@@ -830,3 +831,30 @@ class TestMakeToolGuard:
                 tool_request("export_dashboard" if owner != "report_reviewer" else "calculate_kpis", {}), execute
             )
             assert execute.calls == [], role
+
+
+class TestRespondRedactsPii:
+    """Крок 4.2г. Вихідний guardrail: respond пропускає готову відповідь через guardrails.redact_pii.
+
+    Відповідь користувачу = redact_pii(текст фінальної відповіді підграфа). Решта make_respond —
+    як була: тексти агентів у стані не змінюються, маскується лише те, що бачить користувач.
+    """
+
+    async def test_phone_and_email_are_hidden(self):
+        agent = FakeAgent("Покупець просив дзвонити: +380 63 776 78 64, пошта ivan.petrenko@example.com")
+        result = await langgraph_mas.make_respond(agent)({"messages": answered_question(), "detail": "short"})
+        [reply] = result["messages"]
+        assert reply.content == f"Покупець просив дзвонити: {REDACTED}, пошта {REDACTED}"
+
+    async def test_sales_numbers_stay(self):
+        agent = FakeAgent("Виручка 2026-Q1: 55,4 млн (55358959.5); Київ — 18 828 427")
+        result = await langgraph_mas.make_respond(agent)({"messages": answered_question(), "detail": "short"})
+        assert result["messages"][0].content == agent.answer
+
+    async def test_agent_replies_in_state_are_not_rewritten(self):
+        # respond додає лише свою відповідь: репліки агентів (дані для trace) лишаються як були
+        state = {"messages": answered_question(), "detail": "short"}
+        agent = FakeAgent("Телефон: 063-776-78-64")
+        result = await langgraph_mas.make_respond(agent)(state)
+        assert len(result["messages"]) == 1
+        assert state["messages"] == answered_question()
