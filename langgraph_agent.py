@@ -47,6 +47,9 @@ class AgentState(MessagesState):
     # Ключ із prompts.DETAIL_LEVELS («коротко», «детально»): його перемикають команди користувача,
     # а модель отримує опис рівня. У стані, а не в промпті: на кроці 5 він збережеться разом з історією.
     detail: str
+    # Успішні виклики інших агентів у цьому питанні (крок 4.3в, MAS). Підграфу самому не потрібне,
+    # але без поля LangGraph відкинув би done з входу, і guard не побачив би його в request.state.
+    done: list[dict]
 
 
 async def get_sales_tools() -> list[BaseTool]:

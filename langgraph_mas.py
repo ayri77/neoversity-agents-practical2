@@ -15,9 +15,10 @@ decide, workers і respond передаються в build_mas ззовні: у 
 
 Карта модуля (крок, що її зробив):
     AGENTS, FINISH, MAX_HOPS, Route, MasState   ✅ 3.2   константи й форма стану
-    input_guard(state)                          ✅ 4.2а  вхідний guardrail: інʼєкція → відмова кодом
+    input_guard(state)                          ✅ 4.2а  вхідний guardrail: інʼєкція → відмова кодом; ✅ 4.3в — скидає done
+    successful_calls(messages)                  ✅ 4.3в  успішні виклики інструментів → done
     supervisor(state, decide)                   ✅ 3.2   вузол «кого кликати далі»
-    make_worker(name, agent)                    ✅ 3.3а  підграф агента → вузол
+    make_worker(name, agent)                    ✅ 3.3а  підграф агента → вузол; ✅ 4.3в — передає й доповнює done
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
@@ -38,6 +39,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from collections.abc import Awaitable, Callable
@@ -92,6 +94,9 @@ class MasState(MessagesState):
     task: str  # доручення поточному агенту з останнього Route
     hops: int  # скільки разів супервізор уже передав роботу агенту
     blocked: str  # причина, з якої input_guard зупинив питання (крок 4.2а); немає — вхід чистий
+    # Успішні виклики інструментів після останнього питання: [{"tool", "period"}] (крок 4.3в).
+    # Скидає input_guard, доповнюють агенти, читає guard перед export_dashboard.
+    done: list[dict]
 
 
 Decide = Callable[[MasState], Awaitable[Route]]
@@ -118,7 +123,8 @@ def input_guard(state: MasState) -> Command:
                 return Command(goto=END, update=update)
             break
 
-    return Command(goto="supervisor")
+    # Нове питання — перевірки з нуля: KPI попереднього питання не відкривають експорт у цьому.
+    return Command(goto="supervisor", update={"done": []})
 
 
 async def supervisor(state: MasState, decide: Decide) -> Command:
@@ -142,6 +148,35 @@ async def supervisor(state: MasState, decide: Decide) -> Command:
         return Command(goto="respond", update={"task": route.task})
 
     return Command(goto=route.next, update={"task": route.task, "hops": hops + 1})
+
+
+def successful_calls(messages: list[BaseMessage]) -> list[dict]:
+    """Успішні виклики інструментів у повідомленнях підграфа: [{"tool": ..., "period": ...}, ...].
+
+    Береться кожне ToolMessage, чий text — конверт {"status": "ok", "data": {..., "period": ...}}:
+    tool — message.name (його ставить ToolNode), period — data["period"] (сервер його вже
+    нормалізував, напр. "2026-Q1"). Порядок — як у messages, повтори лишаються. Пропускаються:
+    інші типи повідомлень, текст не JSON, JSON не словник (format_numbers повертає список),
+    status не "ok" (і відмови guardrails), data без "period". Читає make_worker (крок 4.3в), а
+    done зі стану — guard перед export_dashboard (check_export_ready, крок 4.3б).
+    """
+    tools_done = []
+    for message in messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        # text, а не content: адаптер MCP кладе в content список блоків.
+        try:
+            reply = json.loads(message.text)
+        except json.JSONDecodeError:
+            continue
+        # .get, а не []: чужий JSON без конверта (status, data) — не помилка, а просто не наш виклик.
+        if not isinstance(reply, dict) or reply.get("status") != "ok":
+            continue
+        data = reply.get("data")
+        if not isinstance(data, dict) or not data.get("period"):
+            continue
+        tools_done.append({"tool": message.name, "period": data["period"]})
+    return tools_done
 
 
 def make_worker(name: str, agent: Runnable) -> Node:
@@ -170,12 +205,18 @@ def make_worker(name: str, agent: Runnable) -> Node:
             "messages": messages,
             # Без detail вузол моделі з кроку 2 впаде на state["detail"].
             "detail": state.get("detail", prompts.DEFAULT_DETAIL),
+            # Копія: що б підграф не зробив зі своїм списком, done у стані MAS не зміниться.
+            "done": [*state.get("done", [])],
         }
         result = await agent.ainvoke(payload)
 
         # У спільну розмову — лише фінальна репліка, підписана іменем агента: виклики інструментів
         # лишаються в підграфі, а супервізор і код бачать, хто що сказав.
-        return {"messages": [AIMessage(result["messages"][-1].content, name=name)]}
+        return {
+            "messages": [AIMessage(result["messages"][-1].content, name=name)],
+            # Увесь список, а не лише нове: у done немає редʼюсера, значення замінюється цілком.
+            "done": [*state.get("done", []), *successful_calls(result["messages"])],
+        }
 
     return worker
 

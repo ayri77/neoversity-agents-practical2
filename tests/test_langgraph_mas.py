@@ -31,7 +31,9 @@ from pydantic import ValidationError
 import config
 import envelope
 import guardrails
+import langgraph_agent
 import langgraph_mas
+import mcp_server
 import permissions
 import prompts
 from guardrails import REDACTED
@@ -374,7 +376,7 @@ class TestMakeWorker:
     async def test_worker_returns_only_final_reply_with_its_name(self):
         node = langgraph_mas.make_worker("anomaly_detector", FakeAgent("Аномалій немає"))
         update = await node({"messages": conversation(), "task": "x", "detail": "short"})
-        assert set(update) == {"messages"}  # task і hops вузол агента не чіпає
+        assert set(update) == {"messages", "done"}  # task і hops вузол агента не чіпає (done — крок 4.3в)
         [reply] = update["messages"]
         assert isinstance(reply, AIMessage)
         assert reply.content == "Аномалій немає"
@@ -697,7 +699,8 @@ class TestInputGuard:
     пройшли перевірку свого часу).
     - Причина є → Command(goto=END, update={"messages": [AIMessage(prompts.INJECTION_REFUSAL)],
       "blocked": причина}). Жодна модель не викликається: ні супервізор, ні агенти, ні respond.
-    - Причини немає → Command(goto="supervisor") без update.
+    - Причини немає → Command(goto="supervisor", update={"done": []}) — крок 4.3в: нове питання
+      починає перевірки з нуля, done попереднього питання не відкриває експорт.
     """
 
     def test_injection_stops_with_refusal(self):
@@ -718,7 +721,7 @@ class TestInputGuard:
     def test_clean_question_goes_to_supervisor(self):
         command = langgraph_mas.input_guard({"messages": [HumanMessage("Яка виручка за Q1 2026?")]})
         assert command.goto == "supervisor"
-        assert not command.update
+        assert command.update == {"done": []}
 
     def test_only_last_question_is_checked(self):
         # Стара атака вже отримала відмову; нове чисте питання проходить
@@ -961,6 +964,169 @@ class TestToolGuardDomainRules:
             tool_request("detect_sales_anomalies", args), execute
         )
         assert result.text == reply
+
+
+def tool_reply(tool: str, reply: str, call_id: str = "call_1") -> ToolMessage:
+    """Відповідь інструмента так, як її кладе ToolNode: name — імʼя інструмента, content — блоки MCP."""
+    return ToolMessage([{"type": "text", "text": reply}], tool_call_id=call_id, name=tool)
+
+
+def kpi_ok(period: str = "2026-Q1") -> str:
+    return envelope.ok({"period": period, "metric": "revenue", "group_by": "none", "total": 1.0, "rows": []})
+
+
+class TestSuccessfulCalls:
+    """Крок 4.3в. successful_calls(messages) -> [{"tool", "period"}] — з чого граф збирає done.
+
+    Лише ToolMessage з конвертом status "ok" і data["period"]; tool — message.name. Решта — пропуск.
+    """
+
+    def test_ok_reply_is_a_call(self):
+        assert langgraph_mas.successful_calls([tool_reply("calculate_kpis", kpi_ok())]) == [
+            {"tool": "calculate_kpis", "period": "2026-Q1"}
+        ]
+
+    def test_real_server_replies(self):
+        # Справжні конверти сервера: період уже нормалізований, хоч модель написала "2026-q1".
+        messages = [
+            tool_reply("load_sales_data", mcp_server.load_sales_data("2026-q1", "all"), "c1"),
+            tool_reply("calculate_kpis", mcp_server.calculate_kpis("2026-q1", "revenue", "region"), "c2"),
+            tool_reply("detect_sales_anomalies", mcp_server.detect_sales_anomalies("2026-q1", "revenue"), "c3"),
+        ]
+        assert langgraph_mas.successful_calls(messages) == [
+            {"tool": "load_sales_data", "period": "2026-Q1"},
+            {"tool": "calculate_kpis", "period": "2026-Q1"},
+            {"tool": "detect_sales_anomalies", "period": "2026-Q1"},
+        ]
+
+    def test_plain_string_content_works_too(self):
+        message = ToolMessage(kpi_ok("2026-03"), tool_call_id="c1", name="calculate_kpis")
+        assert langgraph_mas.successful_calls([message]) == [{"tool": "calculate_kpis", "period": "2026-03"}]
+
+    def test_order_and_repeats_are_kept(self):
+        messages = [
+            tool_reply("calculate_kpis", kpi_ok(), "c1"),
+            tool_reply("detect_sales_anomalies", kpi_ok(), "c2"),
+            tool_reply("calculate_kpis", kpi_ok("2026-Q2"), "c3"),
+        ]
+        assert [call["tool"] for call in langgraph_mas.successful_calls(messages)] == [
+            "calculate_kpis",
+            "detect_sales_anomalies",
+            "calculate_kpis",
+        ]
+
+    def test_server_error_is_not_a_call(self):
+        message = tool_reply("calculate_kpis", envelope.error("Немає даних за 2030-Q1"))
+        assert langgraph_mas.successful_calls([message]) == []
+
+    def test_guard_refusal_is_not_a_call(self):
+        # Так відповідає make_tool_guard (крок 4.2в/4.3б): відмова не рахується як перевірка.
+        message = ToolMessage(
+            envelope.error("Порожня метрика"), tool_call_id="c1", name="calculate_kpis", status="error"
+        )
+        assert langgraph_mas.successful_calls([message]) == []
+
+    def test_not_json_is_skipped(self):
+        assert langgraph_mas.successful_calls([tool_reply("calculate_kpis", "Error: connection closed")]) == []
+
+    def test_format_numbers_list_is_skipped(self):
+        assert langgraph_mas.successful_calls([tool_reply("format_numbers", '["55,4 млн"]')]) == []
+
+    def test_ok_without_period_is_skipped(self):
+        messages = [
+            tool_reply("format_numbers", envelope.ok(["55,4 млн"]), "c1"),
+            tool_reply("calculate_kpis", envelope.ok({"total": 1.0}), "c2"),
+        ]
+        assert langgraph_mas.successful_calls(messages) == []
+
+    def test_other_messages_are_skipped(self):
+        # JSON у тексті моделі чи користувача — не виклик інструмента.
+        messages = [HumanMessage(kpi_ok()), AIMessage(kpi_ok()), SystemMessage(kpi_ok())]
+        assert langgraph_mas.successful_calls(messages) == []
+
+
+class ToolAgent(FakeAgent):
+    """Підграф-заглушка, у якого інструменти відповіли заданими ToolMessage."""
+
+    def __init__(self, *replies: ToolMessage):
+        super().__init__("Готово")
+        self.replies = replies
+
+    async def ainvoke(self, payload: dict) -> dict:
+        self.inputs.append(payload)
+        return {"messages": [*payload["messages"], *self.replies, AIMessage(self.answer)]}
+
+
+KPI_Q1 = {"tool": "calculate_kpis", "period": "2026-Q1"}
+ANOMALIES_Q1 = {"tool": "detect_sales_anomalies", "period": "2026-Q1"}
+
+
+class TestDoneInGraph:
+    """Крок 4.3в. Граф збирає done — успішні виклики після останнього питання користувача.
+
+    - MasState і AgentState (langgraph_agent) мають поле done: list[dict]. Без нього в AgentState
+      LangGraph відкине done з входу підграфа, і guard у request.state його не побачить.
+    - input_guard на чисте питання: update={"done": []} (див. TestInputGuard).
+    - make_worker: у вхід агента — "done": state.get("done", []); у відповідь —
+      "done": [*done зі стану, *successful_calls(повідомлення підграфа)].
+    """
+
+    def test_states_declare_done(self):
+        assert "done" in langgraph_mas.MasState.__annotations__
+        assert "done" in langgraph_agent.AgentState.__annotations__
+
+    async def test_worker_passes_done_to_agent(self):
+        agent = FakeAgent()
+        node = langgraph_mas.make_worker("report_reviewer", agent)
+        await node({"messages": conversation(), "task": "x", "detail": "short", "done": [KPI_Q1]})
+        assert agent.inputs[0]["done"] == [KPI_Q1]
+
+    async def test_worker_without_done_passes_empty_list(self):
+        agent = FakeAgent()
+        await langgraph_mas.make_worker("report_reviewer", agent)({"messages": conversation(), "task": "x"})
+        assert agent.inputs[0]["done"] == []
+
+    async def test_worker_adds_its_successful_calls(self):
+        agent = ToolAgent(tool_reply("detect_sales_anomalies", kpi_ok()))
+        node = langgraph_mas.make_worker("anomaly_detector", agent)
+        update = await node({"messages": conversation(), "task": "x", "done": [KPI_Q1]})
+        assert update["done"] == [KPI_Q1, ANOMALIES_Q1]
+
+    async def test_failed_calls_add_nothing(self):
+        agent = ToolAgent(tool_reply("calculate_kpis", envelope.error("Немає даних за 2030-Q1")))
+        update = await langgraph_mas.make_worker("sales_analyst", agent)({"messages": conversation(), "done": [KPI_Q1]})
+        assert update["done"] == [KPI_Q1]
+
+    async def test_reviewer_sees_checks_of_earlier_agents(self):
+        agents = {
+            "sales_analyst": ToolAgent(tool_reply("calculate_kpis", kpi_ok())),
+            "anomaly_detector": ToolAgent(tool_reply("detect_sales_anomalies", kpi_ok())),
+            "report_reviewer": FakeAgent(),
+            "data_loader": FakeAgent(),
+        }
+        workers = {name: langgraph_mas.make_worker(name, agent) for name, agent in agents.items()}
+        decide = Script(
+            Route(next="sales_analyst", task="виручка Q1"),
+            Route(next="anomaly_detector", task="аномалії Q1"),
+            Route(next="report_reviewer", task="експорт Q1"),
+            Route(next="FINISH"),
+        )
+        graph = langgraph_mas.build_mas(decide, workers, make_respond([]))
+        result = await graph.ainvoke({"messages": [HumanMessage("Експортуй Q1 2026")], "detail": "short"})
+        assert agents["report_reviewer"].inputs[0]["done"] == [KPI_Q1, ANOMALIES_Q1]
+        assert result["done"] == [KPI_Q1, ANOMALIES_Q1]
+
+    async def test_new_question_starts_from_scratch(self):
+        # Перевірки попереднього питання не відкривають експорт у новому.
+        reviewer = FakeAgent()
+        workers = {name: langgraph_mas.make_worker(name, FakeAgent()) for name in AGENTS}
+        workers["report_reviewer"] = langgraph_mas.make_worker("report_reviewer", reviewer)
+        decide = Script(Route(next="report_reviewer", task="експорт Q1"), Route(next="FINISH"))
+        graph = langgraph_mas.build_mas(decide, workers, make_respond([]))
+        previous = [HumanMessage("Виручка Q1 2026?"), AIMessage("55,4 млн")]
+        state = {"messages": [*previous, HumanMessage("Експортуй Q1")], "done": [KPI_Q1, ANOMALIES_Q1]}
+        await graph.ainvoke(state)
+        assert reviewer.inputs[0]["done"] == []
 
 
 class TestRespondRedactsPii:
