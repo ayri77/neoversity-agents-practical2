@@ -5,13 +5,18 @@
     redact_pii(text) -> str                   ✅ 4.1б  вихід: e-mail і телефони → REDACTED
     validate_args(tool, args) -> str | None   ✅ 4.1в  аргументи інструмента → помилка, інакше None
     check_tool_call(agent, tool, args)        ✅ 4.2б  allowlist агента + validate_args → помилка, інакше None
+    check_export_ready(done, period)          ✅ 4.3а  правило А: експорт лише після KPI й аномалій за той самий період
+    check_kpi_result(content) -> str | None   ✅ 4.3а  правила Б і В: порожня метрика, неузгоджені агрегати
 
 Де працюють у графі (крок 4.2, langgraph_mas.py): detect_injection — вузол input_guard перед
 супервізором; check_tool_call — make_tool_guard перед кожним інструментом; redact_pii — у respond.
+Доменні правила (крок 4.3б) — теж у make_tool_guard: check_export_ready перед export_dashboard,
+check_kpi_result — після calculate_kpis, над його відповіддю.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Literal
 
@@ -186,4 +191,76 @@ def check_tool_call(agent: str, tool: str, args: dict) -> str | None:
         return f"Інструмент {tool} не дозволений для агента {agent}"
     if tool in TOOL_ARGS:
         return validate_args(tool, args)
+    return None
+
+
+# --- Доменні правила (крок 4.3а) ---
+
+# Правило А. check_export_ready перевіряє, що кожен із цих інструментів є в done за період
+# експорту; відсутні називає в тексті помилки. Порядок кортежу — порядок у повідомленні.
+EXPORT_PREREQUISITES = ("calculate_kpis", "detect_sales_anomalies")
+
+# Правило В. Метрика → розбивки, де сума рядків мусить дорівнювати total. check_kpi_result
+# перевіряє суму, лише коли metric є ключем і group_by є в його кортежі; решту пропускає.
+# Перевірено на даних 19.12: виручка сходиться в усіх чотирьох розбивках; замовлення — крім
+# category (замовлення з кількома категоріями є в кожній); чеки й частки не додаються взагалі.
+ADDITIVE_GROUPS = {
+    "revenue": ("region", "month", "channel", "category"),
+    "orders": ("region", "month", "channel"),
+}
+
+# Правило В. Різниця суми й total, більша за це, — розбіжність; менша — похибка float.
+AGGREGATE_TOLERANCE = 0.01
+
+
+def check_export_ready(done: list[dict], period: str) -> str | None:
+    """Правило А: чи можна вже експортувати — KPI й аномалії пораховано в цьому питанні за period.
+
+    done — успішні виклики після останнього питання користувача, кожен {"tool": ..., "period": ...}
+    (збирає граф, крок 4.3в; period там уже нормалізований сервером, напр. "2026-Q1").
+    period — аргумент export_dashboard як його написала модель ("2026-q1" теж можливий): його
+    нормалізуй validation.parse_period. Він уже пройшов validate_args, тож ValueError не буде.
+    Повертає None, якщо кожен з EXPORT_PREREQUISITES є в done саме за цей період; інакше — текст
+    помилки для моделі, де названо всі відсутні інструменти й період.
+    """
+    # Порівнюємо мітки, а не місяці: перевірка за Q1 не відкриває експорт березня (рішення 19.12).
+    label, _ = validation.parse_period(period)
+    used_tools = [call["tool"] for call in done if call["period"] == label]
+    # Обхід EXPORT_PREREQUISITES, а не різниця множин: порядок у повідомленні сталий.
+    missed_tools = [tool for tool in EXPORT_PREREQUISITES if tool not in used_tools]
+    if missed_tools:
+        return f"Для періоду {label} не виконана перевірка даних за допомогою {', '.join(missed_tools)}"
+    return None
+
+
+def check_kpi_result(content: str) -> str | None:
+    """Правила Б і В: перевірити відповідь calculate_kpis, перш ніж її побачить модель.
+
+    content — рядок-конверт від сервера (envelope). Повертає None, якщо перевіряти нічого
+    (помилка сервера, не JSON) або все гаразд; інакше — текст помилки для моделі:
+    Б — total чи значення в rows порожнє (None) або rows порожній список;
+    В — для пари з ADDITIVE_GROUPS сума rows відрізняється від total більше за AGGREGATE_TOLERANCE.
+    """
+    # Не JSON — так ToolNode віддає виняток інструмента; помилку сервера модель і так побачить.
+    try:
+        reply = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if reply["status"] != "ok":
+        return None
+
+    data = reply["data"]
+    metric, label, total, group_by = data["metric"], data["period"], data["total"], data["group_by"]
+
+    # Правило Б. Порожнє — лише None: нуль (місяць без повернень) — справжнє значення.
+    if total is None:
+        return f"Значення 'total' для метрики {metric} порожнє в періоді {label}"
+    values = [row["value"] for row in data["rows"]]
+    if not values or any(value is None for value in values):
+        return f"Є порожнє значення 'value' для метрики {metric} в періоді {label}"
+
+    # Правило В — після Б: сума з None впала б із TypeError.
+    additive = group_by in ADDITIVE_GROUPS.get(metric, ())
+    if additive and abs(sum(values) - total) > AGGREGATE_TOLERANCE:
+        return f"Неузгоджена з 'total' сума для рядків метрики {metric} в періоді {label}"
     return None

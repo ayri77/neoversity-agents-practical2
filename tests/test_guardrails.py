@@ -6,6 +6,7 @@ import inspect
 
 import pytest
 
+import envelope
 import guardrails
 import mcp_server
 import validation
@@ -300,3 +301,205 @@ class TestCheckToolCall:
 
     def test_supervisor_has_no_data_tools(self):
         assert guardrails.check_tool_call("supervisor", "calculate_kpis", kpi_args()) is not None
+
+
+# --- Доменні правила (крок 4.3а) ---
+
+
+def call(tool, period="2026-Q1"):
+    """Один успішний виклик у done, як його запише граф (крок 4.3в)."""
+    return {"tool": tool, "period": period}
+
+
+KPI = call("calculate_kpis")
+ANOMALIES = call("detect_sales_anomalies")
+
+
+class TestCheckExportReady:
+    """Правило А: експорт лише після calculate_kpis і detect_sales_anomalies за той самий період."""
+
+    def test_both_done_is_ready(self):
+        assert guardrails.check_export_ready([KPI, ANOMALIES], "2026-Q1") is None
+
+    def test_order_and_extra_tools_do_not_matter(self):
+        done = [ANOMALIES, call("format_numbers"), call("load_sales_data"), KPI]
+        assert guardrails.check_export_ready(done, "2026-Q1") is None
+
+    def test_repeated_calls_are_fine(self):
+        assert guardrails.check_export_ready([KPI, KPI, ANOMALIES], "2026-Q1") is None
+
+    def test_period_as_model_writes_it(self):
+        # Модель може написати період інакше, ніж його повертає сервер.
+        assert guardrails.check_export_ready([KPI, ANOMALIES], " 2026-q1 ") is None
+
+    def test_nothing_done_names_both_tools_and_period(self):
+        error = guardrails.check_export_ready([], "2026-Q1")
+        assert "calculate_kpis" in error
+        assert "detect_sales_anomalies" in error
+        assert "2026-Q1" in error
+
+    def test_only_kpi_names_anomalies(self):
+        error = guardrails.check_export_ready([KPI], "2026-Q1")
+        assert "detect_sales_anomalies" in error
+        assert "calculate_kpis" not in error
+
+    def test_only_anomalies_names_kpi(self):
+        error = guardrails.check_export_ready([ANOMALIES], "2026-Q1")
+        assert "calculate_kpis" in error
+        assert "detect_sales_anomalies" not in error
+
+    def test_other_tools_do_not_count(self):
+        error = guardrails.check_export_ready([call("load_sales_data")], "2026-Q1")
+        assert "calculate_kpis" in error
+        assert "detect_sales_anomalies" in error
+
+    def test_checked_other_period_is_not_enough(self):
+        # Перевірили Q1, а експортують Q2 — саме те, від чого правило й захищає.
+        error = guardrails.check_export_ready([KPI, ANOMALIES], "2026-Q2")
+        assert "calculate_kpis" in error
+        assert "detect_sales_anomalies" in error
+        assert "2026-Q2" in error
+
+    def test_month_is_not_its_quarter(self):
+        done = [call("calculate_kpis", "2026-03"), call("detect_sales_anomalies", "2026-03")]
+        assert guardrails.check_export_ready(done, "2026-Q1") is not None
+
+    def test_mixed_periods(self):
+        done = [KPI, call("detect_sales_anomalies", "2026-Q2")]
+        error = guardrails.check_export_ready(done, "2026-Q1")
+        assert "detect_sales_anomalies" in error
+        assert "calculate_kpis" not in error
+
+
+# Справжня відповідь calculate_kpis("2026-Q1", "revenue", "region") на даних проєкту.
+REVENUE_TOTAL = 55358959.5
+REVENUE_BY_REGION = [
+    {"group": "Дніпро", "value": 8657842.0},
+    {"group": "Київ", "value": 18828426.5},
+    {"group": "Львів", "value": 11687343.0},
+    {"group": "Одеса", "value": 9272214.0},
+    {"group": "Харків", "value": 6913134.0},
+]
+
+
+def kpi_reply(metric="revenue", group_by="region", total=REVENUE_TOTAL, rows=None):
+    """Конверт відповіді calculate_kpis, як його будує сервер (лише поля, потрібні перевірці)."""
+    if rows is None:
+        rows = REVENUE_BY_REGION
+    data = {"period": "2026-Q1", "metric": metric, "group_by": group_by, "total": total, "rows": rows}
+    return envelope.ok(data)
+
+
+def changed(rows, index, value):
+    """Копія rows, де значення в рядку index замінене на value."""
+    copy = [dict(row) for row in rows]
+    copy[index]["value"] = value
+    return copy
+
+
+class TestCheckKpiResultPassesThrough:
+    """Що перевірка пропускає без змін: помилки сервера, не JSON і метрики, які не додаються."""
+
+    def test_real_revenue_by_region_is_consistent(self):
+        assert guardrails.check_kpi_result(kpi_reply()) is None
+
+    def test_real_mcp_reply_is_consistent(self):
+        # Не підробка, а справжній виклик інструмента на базі проєкту.
+        reply = mcp_server.calculate_kpis("2026-Q1", "revenue", "category")
+        assert guardrails.check_kpi_result(reply) is None
+
+    def test_server_error_is_not_checked(self):
+        assert guardrails.check_kpi_result(envelope.error("Немає даних за 2030-Q1")) is None
+
+    def test_not_json_is_not_checked(self):
+        # Так ToolNode віддає виняток інструмента: текстом, а не конвертом.
+        assert guardrails.check_kpi_result("Error: connection closed") is None
+
+    def test_group_by_none_is_fine(self):
+        rows = [{"group": "all", "value": REVENUE_TOTAL}]
+        assert guardrails.check_kpi_result(kpi_reply(group_by="none", rows=rows)) is None
+
+    def test_orders_by_category_do_not_add_up_by_design(self):
+        # Справжні числа 2026-Q1: замовлення з кількома категоріями є в кожній з них.
+        rows = [
+            {"group": "Аксесуари", "value": 900},
+            {"group": "Ноутбуки", "value": 1000},
+            {"group": "Смартфони", "value": 978},
+        ]
+        assert guardrails.check_kpi_result(kpi_reply("orders", "category", 2067, rows)) is None
+
+    def test_avg_check_does_not_add_up_by_design(self):
+        rows = [{"group": "offline", "value": 27000.0}, {"group": "online", "value": 26662.31}]
+        assert guardrails.check_kpi_result(kpi_reply("avg_check", "channel", 26782.27, rows)) is None
+
+    def test_return_rate_does_not_add_up_by_design(self):
+        rows = [{"group": "2026-01", "value": 0.034}, {"group": "2026-02", "value": 0.033}]
+        assert guardrails.check_kpi_result(kpi_reply("return_rate", "month", 0.0334, rows)) is None
+
+    def test_zero_total_is_a_value_not_empty(self):
+        # Місяць без повернень: частка 0.0 — справжнє число, а не порожнеча.
+        rows = [{"group": "all", "value": 0.0}]
+        assert guardrails.check_kpi_result(kpi_reply("return_rate", "none", 0.0, rows)) is None
+
+    def test_zero_in_a_row_is_a_value_not_empty(self):
+        rows = [{"group": "Київ", "value": 0}, {"group": "Львів", "value": 12}]
+        assert guardrails.check_kpi_result(kpi_reply("orders", "region", 12, rows)) is None
+
+    def test_float_noise_is_not_a_mismatch(self):
+        rows = changed(REVENUE_BY_REGION, 0, 8657842.0 + 0.000001)
+        assert guardrails.check_kpi_result(kpi_reply(rows=rows)) is None
+
+
+class TestCheckKpiResultEmptyMetric:
+    """Правило Б: порожня метрика — помилка, а не число."""
+
+    def test_total_none(self):
+        error = guardrails.check_kpi_result(kpi_reply(total=None))
+        assert "порожн" in error.lower()
+        assert "revenue" in error
+
+    def test_row_value_none(self):
+        error = guardrails.check_kpi_result(kpi_reply(rows=changed(REVENUE_BY_REGION, 2, None)))
+        assert "порожн" in error.lower()
+
+    def test_no_rows(self):
+        error = guardrails.check_kpi_result(kpi_reply(rows=[]))
+        assert "порожн" in error.lower()
+
+    def test_empty_avg_check_is_caught_too(self):
+        # Правило Б — для будь-якої метрики, не лише для тих, що додаються.
+        rows = [{"group": "offline", "value": None}, {"group": "online", "value": 26662.31}]
+        error = guardrails.check_kpi_result(kpi_reply("avg_check", "channel", 26782.27, rows))
+        assert "порожн" in error.lower()
+
+
+class TestCheckKpiResultAggregates:
+    """Правило В: сума рядків адитивної метрики дорівнює total."""
+
+    def test_revenue_by_region_off_by_thousand(self):
+        rows = changed(REVENUE_BY_REGION, 1, 18828426.5 + 1000)
+        error = guardrails.check_kpi_result(kpi_reply(rows=rows))
+        assert "неузгоджен" in error.lower()
+        assert "revenue" in error
+
+    def test_one_kopeck_and_a_bit_is_a_mismatch(self):
+        rows = changed(REVENUE_BY_REGION, 0, 8657842.0 + 0.02)
+        assert guardrails.check_kpi_result(kpi_reply(rows=rows)) is not None
+
+    def test_revenue_by_category_must_add_up(self):
+        rows = changed(REVENUE_BY_REGION, 0, 1.0)
+        error = guardrails.check_kpi_result(kpi_reply(group_by="category", rows=rows))
+        assert "неузгоджен" in error.lower()
+
+    @pytest.mark.parametrize("group_by", ["region", "month", "channel"])
+    def test_orders_must_add_up(self, group_by):
+        rows = [{"group": "a", "value": 1000}, {"group": "b", "value": 1000}]
+        error = guardrails.check_kpi_result(kpi_reply("orders", group_by, 2067, rows))
+        assert "неузгоджен" in error.lower()
+        assert "orders" in error
+
+    def test_empty_is_reported_before_mismatch(self):
+        # Сума з None не рахується: спершу правило Б, і без винятку TypeError.
+        rows = changed(REVENUE_BY_REGION, 0, None)
+        error = guardrails.check_kpi_result(kpi_reply(rows=rows))
+        assert "порожн" in error.lower()
