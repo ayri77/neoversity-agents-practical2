@@ -10,6 +10,9 @@ import pytest
 from crewai import Process
 from crewai.llms.base_llm import BaseLLM
 from crewai.tools import BaseTool
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import config
 import crewai_mas
@@ -458,3 +461,106 @@ class TestMain:
         crew_console(" так ")
         assert crewai_mas.ask_in_terminal("Експортувати?") == "так"
         assert "Експортувати?" in capsys.readouterr().out
+
+
+# ============================ Крок 7г ============================
+
+
+@pytest.fixture
+def spans(monkeypatch):
+    """Trace у памʼять замість LangSmith; повертає функцію, що віддає записані відрізки."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(crewai_mas, "TRACER", provider.get_tracer("test"))
+    return exporter.get_finished_spans
+
+
+class TestTraceAttributes:
+    """Крок 7г. trace_attributes(question, *tags) -> dict."""
+
+    def test_signature_of_run(self):
+        assert crewai_mas.trace_attributes("Виручка Q1?", "terminal", "demo") == {
+            "langsmith.trace.name": "Виручка Q1?",
+            "langsmith.span.tags": "crewai,terminal,demo",
+            "input.value": "Виручка Q1?",
+        }
+
+    def test_long_question(self):
+        attributes = crewai_mas.trace_attributes("я" * 200)
+        assert attributes["langsmith.trace.name"] == "я" * config.RUN_NAME_CHARS
+        assert attributes["langsmith.span.tags"] == "crewai"
+        assert attributes["input.value"] == "я" * 200
+
+
+class TestTracedCall:
+    """Крок 7г. traced_call(agent, tool, args, session, execute) -> str."""
+
+    def test_call_is_recorded(self, spans):
+        session = Session(ask=Person())
+        assert crewai_mas.traced_call("sales_analyst", "calculate_kpis", KPI_ARGS, session, Execute()) == KPI_OK
+        assert session.done == [{"tool": "calculate_kpis", "period": "2026-Q1"}]
+        [span] = spans()
+        assert span.name == "calculate_kpis"
+        assert span.attributes["langsmith.span.kind"] == "tool"
+        assert json.loads(span.attributes["input.value"]) == KPI_ARGS
+        assert span.attributes["output.value"] == KPI_OK
+
+    def test_refusal_is_recorded_with_reason(self, spans):
+        args = {**KPI_ARGS, "period": "перший квартал"}
+        reply = crewai_mas.traced_call("sales_analyst", "calculate_kpis", args, Session(ask=Person()), Execute())
+        [span] = spans()
+        assert problem_of(span.attributes["output.value"]) == problem_of(reply)
+        assert "перший квартал" in span.attributes["input.value"], "кирилиця — читабельна, без \\u04XX"
+
+
+class TestTracingInMain:
+    """Крок 7г. main: одне питання — один кореневий відрізок із питанням і відповіддю."""
+
+    def test_question_is_root_span(self, crew_console, fake_crew, spans):
+        crew_console("Виручка Q1?", "exit")
+        crewai_mas.main()
+        [root] = spans()
+        assert root.parent is None
+        assert root.attributes["langsmith.span.tags"] == "crewai,terminal"
+        assert root.attributes["output.value"] == fake_crew.answer
+
+
+class TestSetupTracing:
+    """Крок 7г. setup_tracing: вмикається лише змінною LANGSMITH_TRACING."""
+
+    @pytest.fixture(autouse=True)
+    def installed(self, monkeypatch):
+        """Справжнього підключення не робимо: воно глобальне для процесу й зачепило б інші тести."""
+        log = []
+        monkeypatch.setattr(crewai_mas.trace, "set_tracer_provider", lambda provider: log.append("provider"))
+        for name in ("CrewAIInstrumentor", "OpenAIInstrumentor"):
+            fake = SimpleNamespace(instrument=lambda tracer_provider, name=name: log.append(name))
+            monkeypatch.setattr(crewai_mas, name, lambda fake=fake: fake)
+        # shutdown потрібен: TracerProvider кличе його, коли процес завершується.
+        processor = SimpleNamespace(shutdown=lambda: None)
+        monkeypatch.setattr(crewai_mas, "OtelSpanProcessor", lambda **kwargs: log.append(kwargs) or processor)
+        return log
+
+    def test_off_by_default(self, installed):
+        crewai_mas.setup_tracing()
+        assert installed == []
+
+    def test_on(self, installed, monkeypatch):
+        monkeypatch.setenv("LANGSMITH_TRACING", "true")
+        monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
+        monkeypatch.setenv("LANGSMITH_PROJECT", "demo")
+        monkeypatch.setenv("LANGSMITH_ENDPOINT", "")
+        crewai_mas.setup_tracing()
+        assert installed == [
+            {"api_key": "test-key", "project": "demo", "url": None},
+            "provider",
+            "CrewAIInstrumentor",
+            "OpenAIInstrumentor",
+        ]
+
+    def test_on_without_key_stops(self, installed, monkeypatch):
+        monkeypatch.setenv("LANGSMITH_TRACING", "true")
+        with pytest.raises(SystemExit, match="LANGSMITH_API_KEY"):
+            crewai_mas.setup_tracing()
+        assert installed == []

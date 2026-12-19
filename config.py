@@ -15,6 +15,9 @@ SERVER_PATH = str(Path(__file__).resolve().parent / "mcp_server.py")
 # а якщо змінної немає, сервер бере власне значення за замовчуванням.
 FORWARDED_ENV = ("SALES_DB_PATH", "EXPORT_DIR")
 
+# Назва запуску в LangSmith — до стількох символів: довше в списку однаково не видно.
+RUN_NAME_CHARS = 60
+
 
 def today() -> date:
     """Поточний день — єдине джерело «сьогодні» для всього проєкту."""

@@ -74,6 +74,7 @@ import guardrails
 import hitl
 import prompts
 import validation
+from config import RUN_NAME_CHARS
 from langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
 from permissions import tools_for
 
@@ -500,10 +501,6 @@ async def ask_in_terminal(text: str) -> str:
     print(text)
     answer = await asyncio.to_thread(input, "> ")
     return answer.strip()
-
-
-# Назва запуску в LangSmith — до стількох символів: довше в списку однаково не видно.
-RUN_NAME_CHARS = 60
 
 
 def trace_config(name: str, *tags: str) -> dict:

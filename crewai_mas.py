@@ -6,7 +6,7 @@ validation): тут лише спосіб, яким їх підключено д
 Карта модуля (крок, що її зробить):
     Session                                            ✅ 7а   памʼять діалогу: done, відмова людини, ask; 7в — history
     guarded_call(agent, tool, args, session, execute)  ✅ 7а   усі перевірки навколо одного виклику інструмента
-    GuardedTool                                        ✅ 7а   інструмент CrewAI, що працює через guarded_call
+    GuardedTool                                        ✅ 7а   інструмент CrewAI, що працює через guarded_call; 7г — через traced_call
     guarded_tools(agent, tools, session)               ✅ 7б   інструменти агента, кожен в обгортці
     make_agent(name, tools, session, llm) -> Agent     ✅ 7б   один робочий агент
     build_crew(tools, session, llm, detail) -> Crew    ✅ 7б   чотири агенти, менеджер і завдання
@@ -14,7 +14,9 @@ validation): тут лише спосіб, яким їх підключено д
     answer_question(question, session, ...) -> str     ✅ 7в   одне питання: перевірка входу → Crew → redact_pii
     sales_tools(llm)                                   ✅ 7в   інструменти MCP-сервера через CrewAI
     main()                                             ✅ 7в   чат у консолі
-    trace у LangSmith                                  ⏳ 7г
+    setup_tracing()                                    ✅ 7г   CrewAI і виклики OpenAI → LangSmith
+    trace_attributes(question, *tags) -> dict          ✅ 7г   підпис запуску: назва, мітки, питання
+    traced_call(agent, tool, args, session, execute)   ✅ 7г   guarded_call із записом у trace
 
 Чому обгортка, а не хук before_tool_call: заборону хука модель бачить як «Tool execution blocked by
 hook» без причини, а наш конверт помилки пояснює, що виправити.
@@ -24,6 +26,7 @@ hook» без причини, а наш конверт помилки поясн
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Callable
@@ -32,6 +35,11 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
+from langsmith.integrations.otel import OtelSpanProcessor
+from opentelemetry import trace
+from opentelemetry.instrumentation.crewai import CrewAIInstrumentor
+from opentelemetry.instrumentation.openai import OpenAIInstrumentor
+from opentelemetry.sdk.trace import TracerProvider
 
 # До імпорту crewai: інакше фреймворк надсилає власну телеметрію розробникам CrewAI.
 os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
@@ -55,6 +63,9 @@ from terminal import greeting, handle_command
 
 # Стеля кроків менеджера: останній запобіжник від нескінченних доручень, двійник MAX_HOPS.
 MANAGER_MAX_ITER = 12
+
+# Звідси беремо відрізки trace (span). Поки setup_tracing не викликано, нічого нікуди не записується.
+TRACER = trace.get_tracer("practical-2-sales-mas")
 
 
 @dataclass
@@ -127,8 +138,67 @@ def guarded_call(agent: str, tool: str, args: dict, session: Session, execute: C
     return reply
 
 
+def setup_tracing() -> None:
+    """Увімкнути trace у LangSmith, якщо LANGSMITH_TRACING=true. Кличе main, після load_dotenv.
+
+    LangGraph пише в LangSmith сам, а CrewAI — ні: його кроки записує стандарт OpenTelemetry, а
+    OtelSpanProcessor відправляє їх у той самий проєкт, що й LangGraph-версія.
+    """
+    if os.getenv("LANGSMITH_TRACING", "").lower() != "true":
+        return
+    api_key = os.getenv("LANGSMITH_API_KEY")
+    if not api_key:
+        sys.exit("LANGSMITH_TRACING=true, але не задано LANGSMITH_API_KEY у .env")
+
+    provider = TracerProvider()
+    provider.add_span_processor(
+        OtelSpanProcessor(
+            api_key=api_key,
+            project=os.getenv("LANGSMITH_PROJECT") or None,
+            url=os.getenv("LANGSMITH_ENDPOINT") or None,
+        )
+    )
+    trace.set_tracer_provider(provider)
+    # Перший записує Crew, завдання й агентів, другий — виклики моделі з токенами.
+    # Викликів інструментів не записує жоден — для них traced_call.
+    CrewAIInstrumentor().instrument(tracer_provider=provider)
+    OpenAIInstrumentor().instrument(tracer_provider=provider)
+
+
+def trace_attributes(question: str, *tags: str) -> dict[str, str]:
+    """Підпис запуску для LangSmith — двійник trace_config. Кличе main для кореневого відрізка.
+
+    Повертає словник із трьох рядків:
+        "langsmith.trace.name" — перші config.RUN_NAME_CHARS символів питання (назва в списку);
+        "langsmith.span.tags"  — "crewai" і всі tags через кому без пробілів: "crewai,terminal";
+        "input.value"          — питання повністю.
+    """
+    return {
+        "langsmith.trace.name": question[: config.RUN_NAME_CHARS],
+        "langsmith.span.tags": ",".join(["crewai", *tags]),
+        "input.value": question,
+    }
+
+
+def traced_call(agent: str, tool: str, args: dict, session: Session, execute: Callable[[dict], str]) -> str:
+    """guarded_call із записом у trace: що просила модель і що отримала, зокрема причину відмови.
+
+    Кличе GuardedTool; аргументи — ті самі, що в guarded_call.
+    1. Відкрити відрізок: with TRACER.start_as_current_span(tool, attributes={...}) as span:
+       attributes: "langsmith.span.kind" — "tool"; "input.value" — args рядком JSON (ensure_ascii=False).
+    2. Усередині: reply = guarded_call(...); span.set_attribute("output.value", reply).
+    3. Повернути reply без змін.
+    """
+    attributes = {"langsmith.span.kind": "tool", "input.value": json.dumps(args, ensure_ascii=False)}
+    with TRACER.start_as_current_span(tool, attributes=attributes) as span:
+        reply = guarded_call(agent, tool, args, session, execute)
+        # Відмова теж потрапляє сюди: у trace видно причину, а не лише те, що модель спробувала ще раз.
+        span.set_attribute("output.value", reply)
+    return reply
+
+
 class GuardedTool(BaseTool):
-    """Інструмент для агента CrewAI: назва, опис і схема — від справжнього, виклик — через guarded_call."""
+    """Інструмент для агента CrewAI: назва, опис і схема — від справжнього, виклик — через traced_call і guarded_call."""
 
     agent_name: str
     # Any: pydantic інакше перевіряв би ці обʼєкти, а session має лишитися тим самим обʼєктом для всіх.
@@ -136,7 +206,7 @@ class GuardedTool(BaseTool):
     inner: Any
 
     def _run(self, **kwargs: Any) -> str:
-        return guarded_call(self.agent_name, self.name, kwargs, self.session, lambda args: str(self.inner.run(**args)))
+        return traced_call(self.agent_name, self.name, kwargs, self.session, lambda args: str(self.inner.run(**args)))
 
 
 def guarded_tools(agent: str, tools: list[BaseTool], session: Session) -> list[BaseTool]:
@@ -278,6 +348,7 @@ def main() -> None:
     if not model_name:
         sys.exit("Не задано OPENAI_MODEL у .env (див. .env.example)")
 
+    setup_tracing()
     llm = LLM(model=f"openai/{model_name}", temperature=0)
     session = Session(ask=ask_in_terminal)
     tools = sales_tools(llm)
@@ -293,7 +364,10 @@ def main() -> None:
         if question in ("", "exit"):
             break
         known = len(session.done)
-        answer = answer_question(question, session, tools, llm, mode)
+        # Кореневий відрізок: усе, що Crew зробить для цього питання, вкладеться в нього одним деревом.
+        with TRACER.start_as_current_span("question", attributes=trace_attributes(question, "terminal")) as span:
+            answer = answer_question(question, session, tools, llm, mode)
+            span.set_attribute("output.value", answer)
         # Хто й що успішно викликав: у LangGraph ту саму роль грають підписані репліки агентів.
         for call in session.done[known:]:
             print(f"  · {call['tool']} {call['period']}")
