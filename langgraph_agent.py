@@ -14,7 +14,6 @@ import asyncio
 import os
 import sys
 from functools import partial
-from pathlib import Path
 from typing import Annotated, Literal
 
 from dotenv import load_dotenv
@@ -32,13 +31,7 @@ from mcp.client.stdio import get_default_environment
 import config
 import local_tools
 import prompts
-
-# Абсолютний шлях від цього файлу: агента можуть запустити з будь-якої теки.
-SERVER_PATH = str(Path(__file__).resolve().parent / "mcp_server.py")
-
-# Змінні агента, які пересилаємо серверу, — лише імена: значення задає той, хто запускає (тест, користувач),
-# а якщо змінної немає, сервер бере власне значення за замовчуванням.
-FORWARDED_ENV = ("SALES_DB_PATH", "EXPORT_DIR")
+from terminal import greeting, handle_command
 
 
 class AgentState(MessagesState):
@@ -56,10 +49,7 @@ async def get_sales_tools() -> list[BaseTool]:
     """Запустити MCP-сервер продажів і повернути його інструменти як інструменти LangChain."""
     # Не все оточення агента, а системний мінімум плюс наші змінні: серверу не потрібні секрети агента
     # (OPENAI_API_KEY), тож він їх і не отримує — найменші привілеї.
-    server_env = get_default_environment()
-    for name in FORWARDED_ENV:
-        if name in os.environ:
-            server_env[name] = os.environ[name]
+    server_env = {**get_default_environment(), **config.server_env()}
 
     client = MultiServerMCPClient(
         {
@@ -68,7 +58,7 @@ async def get_sales_tools() -> list[BaseTool]:
                 "transport": "stdio",
                 # Той самий Python, що й агент: інакше запуститься перший із PATH, можливо, без пакета mcp.
                 "command": sys.executable,
-                "args": [SERVER_PATH],
+                "args": [config.SERVER_PATH],
                 "env": server_env,
             }
         }
@@ -167,31 +157,6 @@ def build_agent(
     builder.add_conditional_edges("agent", route, ["tools", END])
     builder.add_edge("tools", "agent")
     return builder.compile()
-
-
-# Команди — ключі DETAIL_LEVELS: окремого списку немає, тож новий рівень одразу стає командою.
-COMMANDS = tuple(f"/{level}" for level in prompts.DETAIL_LEVELS)
-
-
-def greeting(version: str, mode: str) -> str:
-    """Текст привітання: режими, команди, версія промпта й поточний режим."""
-    # Повертає текст, а не друкує: консоль його надрукує, UI покаже у своєму вікні.
-    return prompts.GREETING.format(
-        levels="\n".join(f"- {description}" for description in prompts.DETAIL_LEVELS.values()),
-        commands=", ".join(COMMANDS),
-        version=version,
-        level=prompts.DETAIL_LEVELS[mode],
-    )
-
-
-def handle_command(command: str, mode: str) -> tuple[str, str]:
-    """Обробити команду користувача: повертає (новий режим, повідомлення для користувача)."""
-    # Невідома команда повертає поточний режим, а не позначку помилки: результат завжди придатний,
-    # і тому, хто викликає, нема що забути перевірити.
-    level = command.strip().lower().removeprefix("/")
-    if level not in prompts.DETAIL_LEVELS:
-        return mode, f"Невідома команда {command}, режим не змінено. Команди: {', '.join(COMMANDS)}"
-    return level, f"Встановлено режим деталізації: {level}"
 
 
 async def main() -> None:

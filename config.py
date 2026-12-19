@@ -8,6 +8,13 @@ from pathlib import Path
 
 import prompts
 
+# Абсолютний шлях від цього файлу: агента можуть запустити з будь-якої теки.
+SERVER_PATH = str(Path(__file__).resolve().parent / "mcp_server.py")
+
+# Змінні агента, які пересилаємо серверу, — лише імена: значення задає той, хто запускає (тест, користувач),
+# а якщо змінної немає, сервер бере власне значення за замовчуванням.
+FORWARDED_ENV = ("SALES_DB_PATH", "EXPORT_DIR")
+
 
 def today() -> date:
     """Поточний день — єдине джерело «сьогодні» для всього проєкту."""
@@ -32,6 +39,11 @@ def export_dir() -> Path:
     """
     default_dir = Path(__file__).resolve().parent / "exports"
     return Path(os.environ.get("EXPORT_DIR", default_dir))
+
+
+def server_env() -> dict[str, str]:
+    """Змінні для процесу MCP-сервера понад системний мінімум: задані з FORWARDED_ENV, і жодних секретів."""
+    return {name: os.environ[name] for name in FORWARDED_ENV if name in os.environ}
 
 
 def system_prompt_version() -> str:

@@ -4,34 +4,44 @@
 validation): тут лише спосіб, яким їх підключено до CrewAI.
 
 Карта модуля (крок, що її зробить):
-    Session                                            ✅ 7а   памʼять діалогу: done, відмова людини, ask
+    Session                                            ✅ 7а   памʼять діалогу: done, відмова людини, ask; 7в — history
     guarded_call(agent, tool, args, session, execute)  ✅ 7а   усі перевірки навколо одного виклику інструмента
     GuardedTool                                        ✅ 7а   інструмент CrewAI, що працює через guarded_call
     guarded_tools(agent, tools, session)               ✅ 7б   інструменти агента, кожен в обгортці
     make_agent(name, tools, session, llm) -> Agent     ✅ 7б   один робочий агент
     build_crew(tools, session, llm, detail) -> Crew    ✅ 7б   чотири агенти, менеджер і завдання
-    main()                                             ⏳ 7в
+    format_history(history) -> str                     ✅ 7в   попередні питання й відповіді текстом для завдання
+    answer_question(question, session, ...) -> str     ✅ 7в   одне питання: перевірка входу → Crew → redact_pii
+    sales_tools(llm)                                   ✅ 7в   інструменти MCP-сервера через CrewAI
+    main()                                             ✅ 7в   чат у консолі
     trace у LangSmith                                  ⏳ 7г
 
 Чому обгортка, а не хук before_tool_call: заборону хука модель бачить як «Tool execution blocked by
 hook» без причини, а наш конверт помилки пояснює, що виправити.
+
+Запуск діалогу: python crewai_mas.py (потрібен .env з OPENAI_API_KEY і OPENAI_MODEL).
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from dotenv import load_dotenv
 
 # До імпорту crewai: інакше фреймворк надсилає власну телеметрію розробникам CrewAI.
 os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
 # Власний trace CrewAI теж вимкнено: трасуємо в LangSmith (крок 7г).
 os.environ["CREWAI_TRACING_ENABLED"] = "false"
 
-from crewai import Agent, Crew, Process, Task
+from crewai import LLM, Agent, Crew, Process, Task
+from crewai.events.event_listener import EventListener
 from crewai.llms.base_llm import BaseLLM
+from crewai.mcp import MCPServerStdio
 from crewai.tools import BaseTool
 
 import config
@@ -41,6 +51,7 @@ import hitl
 import permissions
 import prompts
 import validation
+from terminal import greeting, handle_command
 
 # Стеля кроків менеджера: останній запобіжник від нескінченних доручень, двійник MAX_HOPS.
 MANAGER_MAX_ITER = 12
@@ -57,8 +68,10 @@ class Session:
     ask: Callable[[str], str]
     # Успішні виклики за діалог: {"tool": ..., "period": ...} — для правила А.
     done: list[dict] = field(default_factory=list)
-    # Людина вже сказала «ні» в цьому питанні; main скидає перед наступним (крок 7в).
+    # Людина вже сказала «ні» в цьому питанні; answer_question скидає на початку кожного (крок 7в).
     export_rejected: bool = False
+    # Попередні (питання, відповідь) — у LangGraph це messages у стані. Відхилених питань тут немає.
+    history: list[tuple[str, str]] = field(default_factory=list)
 
 
 def guarded_call(agent: str, tool: str, args: dict, session: Session, execute: Callable[[dict], str]) -> str:
@@ -170,7 +183,7 @@ def make_agent(name: str, tools: list[BaseTool], session: Session, llm: BaseLLM 
 
 
 def build_crew(tools: list[BaseTool], session: Session, llm: BaseLLM | str, detail: str) -> Crew:
-    """Зібрати систему на одне питання; main далі кличе crew.kickoff(inputs={"history", "question"}).
+    """Зібрати систему на одне питання; kickoff кличе answer_question.
 
     1. agents — make_agent для кожного імені з prompts.AGENT_PROMPTS.
     2. manager — Agent(role="supervisor", goal=prompts.CREW_GOALS["supervisor"],
@@ -200,3 +213,92 @@ def build_crew(tools: list[BaseTool], session: Session, llm: BaseLLM | str, deta
         process=Process.hierarchical,
         manager_agent=manager,
     )
+
+
+def format_history(history: list[tuple[str, str]]) -> str:
+    """Попередня розмова текстом — для {history} у prompts.CREW_TASK. Кличе answer_question.
+
+    На кожну пару (питання, відповідь) — два рядки:
+        Користувач: <питання>
+        Асистент: <відповідь>
+    Усі рядки — через "\\n", без переносу в кінці. Порожня історія → "немає".
+    """
+    if not history:
+        return "немає"
+    lines = [f"Користувач: {question}\nАсистент: {answer}" for question, answer in history]
+    return "\n".join(lines)
+
+
+def answer_question(question: str, session: Session, tools: list[BaseTool], llm: BaseLLM | str, detail: str) -> str:
+    """Одне питання від входу до відповіді. Кличе main.
+
+    1. guardrails.detect_injection(question) знайшов причину → повернути prompts.INJECTION_REFUSAL.
+       Crew не збираємо і в session.history нічого не пишемо: інакше наступне питання понесло б
+       атаку моделі разом з історією.
+    2. session.export_rejected = False: «ні» діяло лише в попередньому питанні.
+    3. crew = build_crew(tools, session, llm, detail)
+       result = crew.kickoff(inputs={"history": format_history(session.history), "question": question})
+    4. answer = guardrails.redact_pii(result.raw) — текст відповіді без контактів покупців.
+    5. Дописати (question, answer) у session.history; повернути answer.
+    """
+    # Причину відмови користувачу не показуємо: вона підказала б, як обійти перевірку.
+    if guardrails.detect_injection(question):
+        return prompts.INJECTION_REFUSAL
+    session.export_rejected = False
+    crew = build_crew(tools, session, llm, detail)
+    history = format_history(session.history)
+    result = crew.kickoff(inputs={"history": history, "question": question})
+    # В історію — вже без контактів: інакше наступне питання знову понесло б їх моделі.
+    answer = guardrails.redact_pii(result.raw)
+    session.history.append((question, answer))
+    return answer
+
+
+def sales_tools(llm: BaseLLM | str) -> list[BaseTool]:
+    """Інструменти MCP-сервера продажів як інструменти CrewAI. Кличе main, один раз за діалог."""
+    # Без цього CrewAI друкує рамку про кожне підключення до сервера; далі те саме робить Crew(verbose=False).
+    EventListener().formatter.verbose = False
+    # Серверу — лише системний мінімум (його додає CrewAI) і наші змінні, без OPENAI_API_KEY.
+    server = MCPServerStdio(command=sys.executable, args=[config.SERVER_PATH], env=config.server_env())
+    # У CrewAI інструменти MCP видає агент, тож беремо тимчасового: список далі ділить guarded_tools.
+    loader = Agent(role="tools", goal="tools", backstory="tools", llm=llm)
+    return loader.get_mcp_tools([server])
+
+
+def ask_in_terminal(text: str) -> str:
+    """Session.ask для терміналу: показати запит людині й прочитати відповідь."""
+    print(text)
+    return input("> ").strip()
+
+
+def main() -> None:
+    """Діалог із CrewAI-версією в консолі: порожній рядок або exit — вихід."""
+    load_dotenv()
+    model_name = os.getenv("OPENAI_MODEL")
+    if not model_name:
+        sys.exit("Не задано OPENAI_MODEL у .env (див. .env.example)")
+
+    llm = LLM(model=f"openai/{model_name}", temperature=0)
+    session = Session(ask=ask_in_terminal)
+    tools = sales_tools(llm)
+
+    mode = prompts.DEFAULT_DETAIL
+    print(greeting("CrewAI, без версії", mode))
+    while True:
+        question = input("> ").strip()
+        if question.startswith("/"):
+            mode, message = handle_command(question, mode)
+            print(message)
+            continue
+        if question in ("", "exit"):
+            break
+        known = len(session.done)
+        answer = answer_question(question, session, tools, llm, mode)
+        # Хто й що успішно викликав: у LangGraph ту саму роль грають підписані репліки агентів.
+        for call in session.done[known:]:
+            print(f"  · {call['tool']} {call['period']}")
+        print(answer)
+
+
+if __name__ == "__main__":
+    main()
