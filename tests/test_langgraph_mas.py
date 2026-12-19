@@ -59,7 +59,11 @@ class Script:
 
 
 class Always:
-    """Супервізор, що завжди відправляє до одного агента: перевірка ліміту передач."""
+    """Супервізор, що завжди відправляє до одного агента: перевірка ліміту передач.
+
+    Доручення щоразу нове («ще раз 1», «ще раз 2»…): однакове поспіль ловить перевірка повтору
+    (крок 4.3г) раніше за ліміт.
+    """
 
     def __init__(self, agent: str):
         self.agent = agent
@@ -67,7 +71,12 @@ class Always:
 
     async def __call__(self, state) -> Route:
         self.calls += 1
-        return Route(next=self.agent, task="ще раз")
+        return Route(next=self.agent, task=f"ще раз {self.calls}")
+
+
+def calls_of(log: list, name: str) -> int:
+    """Скільки разів у журналі працював агент name."""
+    return sum(1 for who, _ in log if who == name)
 
 
 def make_workers(log: list):
@@ -294,7 +303,7 @@ class TestHopLimit:
         decide = Always("sales_analyst")
         result, log = await run(decide)
         limit = langgraph_mas.MAX_HOPS
-        assert log.count(("sales_analyst", "ще раз")) == limit
+        assert calls_of(log, "sales_analyst") == limit
         assert log[-1] == ("respond", None)
         # Після ліміту decide більше не питають: зайвий виклик моделі нічого не змінить
         assert decide.calls == limit
@@ -309,7 +318,7 @@ class TestHopLimit:
         limit = langgraph_mas.MAX_HOPS
         decide = Always("sales_analyst")
         _, log = await run(decide, hops=limit - 1)
-        assert log.count(("sales_analyst", "ще раз")) == 1
+        assert calls_of(log, "sales_analyst") == 1
         assert decide.calls == 1
 
 
@@ -699,8 +708,8 @@ class TestInputGuard:
     пройшли перевірку свого часу).
     - Причина є → Command(goto=END, update={"messages": [AIMessage(prompts.INJECTION_REFUSAL)],
       "blocked": причина}). Жодна модель не викликається: ні супервізор, ні агенти, ні respond.
-    - Причини немає → Command(goto="supervisor", update={"done": []}) — крок 4.3в: нове питання
-      починає перевірки з нуля, done попереднього питання не відкриває експорт.
+    - Причини немає → Command(goto="supervisor") без update. done не скидає (рішення 19.12, крок 4.3г):
+      перевірки живуть усю сесію, інакше відповідь-продовження («назви файл …») їх губить.
     """
 
     def test_injection_stops_with_refusal(self):
@@ -721,7 +730,7 @@ class TestInputGuard:
     def test_clean_question_goes_to_supervisor(self):
         command = langgraph_mas.input_guard({"messages": [HumanMessage("Яка виручка за Q1 2026?")]})
         assert command.goto == "supervisor"
-        assert command.update == {"done": []}
+        assert not command.update
 
     def test_only_last_question_is_checked(self):
         # Стара атака вже отримала відмову; нове чисте питання проходить
@@ -1062,11 +1071,11 @@ ANOMALIES_Q1 = {"tool": "detect_sales_anomalies", "period": "2026-Q1"}
 
 
 class TestDoneInGraph:
-    """Крок 4.3в. Граф збирає done — успішні виклики після останнього питання користувача.
+    """Крок 4.3в. Граф збирає done — успішні виклики інструментів за сесію (крок 4.3г: не за питання).
 
     - MasState і AgentState (langgraph_agent) мають поле done: list[dict]. Без нього в AgentState
       LangGraph відкине done з входу підграфа, і guard у request.state його не побачить.
-    - input_guard на чисте питання: update={"done": []} (див. TestInputGuard).
+    - Між питаннями done переносить main; граф його не скидає.
     - make_worker: у вхід агента — "done": state.get("done", []); у відповідь —
       "done": [*done зі стану, *successful_calls(повідомлення підграфа)].
     """
@@ -1116,17 +1125,106 @@ class TestDoneInGraph:
         assert agents["report_reviewer"].inputs[0]["done"] == [KPI_Q1, ANOMALIES_Q1]
         assert result["done"] == [KPI_Q1, ANOMALIES_Q1]
 
-    async def test_new_question_starts_from_scratch(self):
-        # Перевірки попереднього питання не відкривають експорт у новому.
+    async def test_checks_of_earlier_question_count(self):
+        # Живий прогін 19.12: KPI й аномалії були в першому питанні, а «sales_2026-q1_v2» — продовження.
         reviewer = FakeAgent()
         workers = {name: langgraph_mas.make_worker(name, FakeAgent()) for name in AGENTS}
         workers["report_reviewer"] = langgraph_mas.make_worker("report_reviewer", reviewer)
         decide = Script(Route(next="report_reviewer", task="експорт Q1"), Route(next="FINISH"))
         graph = langgraph_mas.build_mas(decide, workers, make_respond([]))
         previous = [HumanMessage("Виручка Q1 2026?"), AIMessage("55,4 млн")]
-        state = {"messages": [*previous, HumanMessage("Експортуй Q1")], "done": [KPI_Q1, ANOMALIES_Q1]}
+        state = {"messages": [*previous, HumanMessage("sales_2026-q1_v2")], "done": [KPI_Q1, ANOMALIES_Q1]}
         await graph.ainvoke(state)
-        assert reviewer.inputs[0]["done"] == []
+        assert reviewer.inputs[0]["done"] == [KPI_Q1, ANOMALIES_Q1]
+
+
+class FakeGraph:
+    """Граф-заглушка для main: запамʼятовує входи й щоразу «додає» до done один виклик."""
+
+    def __init__(self):
+        self.inputs: list[dict] = []
+
+    async def ainvoke(self, state: dict) -> dict:
+        self.inputs.append(state)
+        done = [*state.get("done", []), {"tool": "calculate_kpis", "period": f"2026-Q{len(self.inputs)}"}]
+        return {"messages": [*state["messages"], AIMessage("відповідь")], "done": done}
+
+
+class TestMainCarriesDone:
+    """Крок 4.3г (А). main переносить done між питаннями: вхід графа — {"messages", "detail", "done"},
+    перше питання — done = [], далі — result["done"] попереднього питання."""
+
+    async def test_done_goes_from_question_to_question(self, mas_console, monkeypatch):
+        graph = FakeGraph()
+        monkeypatch.setattr(langgraph_mas, "build_system", lambda model, tools: graph)
+        mas_console("Виручка Q1?", "Експортуй Q1", "exit")
+        await langgraph_mas.main()
+        assert graph.inputs[0]["done"] == []
+        assert graph.inputs[1]["done"] == [{"tool": "calculate_kpis", "period": "2026-Q1"}]
+
+
+class TestSupervisorRepeat:
+    """Крок 4.3г (Б). Супервізор не дає тому самому агенту те саме доручення двічі поспіль.
+
+    MasState має поле agent: str — кому супервізор востаннє передав роботу. Передача агенту
+    пише в update і "agent": route.next. Якщо route.next == state["agent"] і route.task ==
+    state["task"] — повтор: Command(goto="respond", update={"task": prompts.REPEAT_TASK}),
+    агента не кличемо, hops не збільшуємо. Перевірка — після ліміту MAX_HOPS і після FINISH.
+    """
+
+    async def test_same_agent_same_task_goes_to_respond(self):
+        decide = Script(
+            Route(next="report_reviewer", task="перевір числа"), Route(next="report_reviewer", task="перевір числа")
+        )
+        result, log = await run(decide)
+        assert log == [("report_reviewer", "перевір числа"), ("respond", None)]
+        assert result["task"] == prompts.REPEAT_TASK
+        assert result["hops"] == 1
+
+    async def test_same_agent_new_task_continues(self):
+        decide = Script(
+            Route(next="report_reviewer", task="перевір числа"),
+            Route(next="report_reviewer", task="експортуй 2026-Q1 у csv"),
+            Route(next="FINISH"),
+        )
+        _, log = await run(decide)
+        assert calls_of(log, "report_reviewer") == 2
+
+    async def test_same_task_other_agent_continues(self):
+        decide = Script(
+            Route(next="sales_analyst", task="2026-Q1"),
+            Route(next="anomaly_detector", task="2026-Q1"),
+            Route(next="FINISH"),
+        )
+        _, log = await run(decide)
+        assert [who for who, _ in log] == ["sales_analyst", "anomaly_detector", "respond"]
+
+    async def test_repeat_not_in_a_row_is_allowed(self):
+        # Повернутися до агента з тим самим дорученням після іншого агента — не петля (її стереже MAX_HOPS).
+        decide = Script(
+            Route(next="report_reviewer", task="перевір числа"),
+            Route(next="anomaly_detector", task="аномалії 2026-Q1"),
+            Route(next="report_reviewer", task="перевір числа"),
+            Route(next="FINISH"),
+        )
+        _, log = await run(decide)
+        assert calls_of(log, "report_reviewer") == 2
+
+    async def test_agent_is_remembered(self):
+        decide = Script(
+            Route(next="data_loader", task="огляд"), Route(next="sales_analyst", task="виручка"), Route(next="FINISH")
+        )
+        result, _ = await run(decide)
+        assert result["agent"] == "sales_analyst"
+
+    async def test_finish_after_agent_is_not_a_repeat(self):
+        decide = Script(Route(next="sales_analyst", task=""), Route(next="FINISH", task=""))
+        result, _ = await run(decide)
+        assert result["task"] == ""
+
+    def test_repeat_task_is_written(self):
+        assert prompts.REPEAT_TASK.strip()
+        assert prompts.REPEAT_TASK != prompts.HOP_LIMIT_TASK
 
 
 class TestRespondRedactsPii:

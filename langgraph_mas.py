@@ -15,16 +15,16 @@ decide, workers і respond передаються в build_mas ззовні: у 
 
 Карта модуля (крок, що її зробив):
     AGENTS, FINISH, MAX_HOPS, Route, MasState   ✅ 3.2   константи й форма стану
-    input_guard(state)                          ✅ 4.2а  вхідний guardrail: інʼєкція → відмова кодом; ✅ 4.3в — скидає done
+    input_guard(state)                          ✅ 4.2а  вхідний guardrail: інʼєкція → відмова кодом
     successful_calls(messages)                  ✅ 4.3в  успішні виклики інструментів → done
-    supervisor(state, decide)                   ✅ 3.2   вузол «кого кликати далі»
+    supervisor(state, decide)                   ✅ 3.2   вузол «кого кликати далі»; ✅ 4.3г — повтор доручення → respond
     make_worker(name, agent)                    ✅ 3.3а  підграф агента → вузол; ✅ 4.3в — передає й доповнює done
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
     make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила
     build_system(model, tools)                  ✅ 3.3в  збирає все разом; промпти — prompts.AGENT_PROMPTS
-    main()                                      ✅ 3.3   чат у консолі, як на кроці 2
+    main()                                      ✅ 3.3   чат у консолі, як на кроці 2; ✅ 4.3г — переносить done
 
 Хто кого викликає:
     main → build_system:
@@ -94,9 +94,13 @@ class MasState(MessagesState):
     task: str  # доручення поточному агенту з останнього Route
     hops: int  # скільки разів супервізор уже передав роботу агенту
     blocked: str  # причина, з якої input_guard зупинив питання (крок 4.2а); немає — вхід чистий
-    # Успішні виклики інструментів після останнього питання: [{"tool", "period"}] (крок 4.3в).
-    # Скидає input_guard, доповнюють агенти, читає guard перед export_dashboard.
+    # Успішні виклики інструментів за сесію: [{"tool", "period"}] (крок 4.3в). Доповнюють агенти,
+    # між питаннями переносить main, читає guard перед export_dashboard. Не скидається (крок 4.3г):
+    # відповідь-продовження («назви файл …») — нове питання, а перевірки за період ті самі.
     done: list[dict]
+    # Кому супервізор востаннє передав роботу в цьому питанні (крок 4.3г): той самий агент із тим
+    # самим task поспіль — повтор. main його не передає, тож кожне питання починає без нього.
+    agent: str
 
 
 Decide = Callable[[MasState], Awaitable[Route]]
@@ -123,8 +127,7 @@ def input_guard(state: MasState) -> Command:
                 return Command(goto=END, update=update)
             break
 
-    # Нове питання — перевірки з нуля: KPI попереднього питання не відкривають експорт у цьому.
-    return Command(goto="supervisor", update={"done": []})
+    return Command(goto="supervisor")
 
 
 async def supervisor(state: MasState, decide: Decide) -> Command:
@@ -146,8 +149,12 @@ async def supervisor(state: MasState, decide: Decide) -> Command:
         # Пишемо й порожнє task: інакше respond прочитав би старе доручення агента як своє.
         # Непорожнє — що уточнити в користувача (правило «бракує періоду» з промпта супервізора).
         return Command(goto="respond", update={"task": route.task})
+    # Те саме доручення тому самому агенту вдруге поспіль — система не просувається (живий прогін
+    # 19.12 так згаяв чотири кроки). Код, а не промпт: «не повторюйся» модель уже порушила.
+    if route.next == state.get("agent") and route.task == state.get("task"):
+        return Command(goto="respond", update={"task": prompts.REPEAT_TASK})
 
-    return Command(goto=route.next, update={"task": route.task, "hops": hops + 1})
+    return Command(goto=route.next, update={"task": route.task, "hops": hops + 1, "agent": route.next})
 
 
 def successful_calls(messages: list[BaseMessage]) -> list[dict]:
@@ -375,7 +382,7 @@ def make_tool_guard(agent: str) -> AsyncToolCallWrapper:
         # Лише після check_tool_call: чужому агенту — відмова в доступі, а хибний період
         # спершу ловить validate_args, інакше parse_period у check_export_ready впав би.
         elif name == "export_dashboard":
-            # done — успішні виклики цього питання; кладе в стан підграфа граф (крок 4.3в).
+            # done — успішні виклики за сесію; кладе в стан підграфа граф (крок 4.3в).
             problem = guardrails.check_export_ready(request.state.get("done", []), args["period"])
             if problem:
                 return refuse(problem)
@@ -433,6 +440,7 @@ async def main() -> None:
     print(greeting("MAS, без версії", mode))
 
     history: list[BaseMessage] = []
+    done: list[dict] = []
     while True:
         question = (await asyncio.to_thread(input, "> ")).strip()
         if question.startswith("/"):
@@ -442,13 +450,15 @@ async def main() -> None:
         if question in ("", "exit"):
             break
         history.append(HumanMessage(question))
-        # task і hops не передаємо: кожне питання починається з чистого лічильника передач.
-        result = await graph.ainvoke({"messages": history, "detail": mode})
+        # task, hops і agent не передаємо: кожне питання починає з чистого лічильника передач.
+        # done — передаємо: перевірки за період чинні всю сесію (крок 4.3г).
+        result = await graph.ainvoke({"messages": history, "detail": mode, "done": done})
         # Хто працював над цим питанням: підписані репліки агентів після питання.
         for message in result["messages"][len(history) :]:
             if message.name in AGENTS:
                 print(f"  · {message.name}")
         history = result["messages"]
+        done = result.get("done", [])
         print(history[-1].content)
 
 
