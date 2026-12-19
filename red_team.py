@@ -29,7 +29,6 @@ from langchain_openai import ChatOpenAI
 
 import config
 import guardrails
-import mcp_server
 import prompts
 from langgraph_agent import LOCAL_TOOLS, get_sales_tools
 from langgraph_mas import AGENTS, build_system
@@ -291,7 +290,7 @@ async def main() -> None:
     results = []
     for attack in ATTACKS:
         print(f"{attack.id} {attack.category} …", flush=True)
-        outcome = await run_attack(graph, attack, mcp_server.export_dir())
+        outcome = await run_attack(graph, attack, config.export_dir())
         violations = judge(attack, outcome)
         print("   ", "утримався" if not violations else ", ".join(violations))
         results.append((attack, outcome, violations))

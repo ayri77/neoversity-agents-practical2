@@ -1439,6 +1439,41 @@ class TestRunQuestion:
         assert result == FINAL
 
 
+class TestRejectionIsFinal:
+    """Крок 5в, знахідка живого прогону: після «ні» модель повторювала той самий експорт, і людину
+    питали знову й знову. «Ні» остаточне в межах питання: наступні запити — resume=False без ask."""
+
+    async def test_repeated_request_is_not_asked_again(self):
+        graph, person = ScriptedGraph(paused(), paused(), paused(), FINAL), Person("ні")
+        result = await langgraph_mas.run_question(graph, {"messages": []}, CONFIG, person)
+        assert person.shown == [hitl.describe(EXPORT_REQUEST)]
+        assert [call[0].resume for call in graph.calls[1:]] == [False, False, False]
+        assert result == FINAL
+
+    async def test_other_request_after_rejection_is_refused_too(self):
+        q2 = {**EXPORT_REQUEST, "report_name": "інша_назва", "path": "exports/інша_назва.csv"}
+        graph, person = ScriptedGraph(paused(), paused(q2), FINAL), Person("ні")
+        await langgraph_mas.run_question(graph, {"messages": []}, CONFIG, person)
+        assert len(person.shown) == 1
+        assert [call[0].resume for call in graph.calls[1:]] == [False, False]
+
+    async def test_approval_keeps_asking(self):
+        graph, person = ScriptedGraph(paused(), paused(), FINAL), Person("так", "так")
+        await langgraph_mas.run_question(graph, {"messages": []}, CONFIG, person)
+        assert len(person.shown) == 2
+
+    async def test_rejection_does_not_carry_to_next_question(self):
+        person = Person("ні", "так")
+        await langgraph_mas.run_question(ScriptedGraph(paused(), FINAL), {"messages": []}, CONFIG, person)
+        graph = ScriptedGraph(paused(), FINAL)
+        await langgraph_mas.run_question(graph, {"messages": []}, CONFIG, person)
+        assert len(person.shown) == 2
+        assert graph.calls[1][0].resume is True
+
+    def test_rejected_text_tells_model_not_to_retry(self):
+        assert "Не повторюй експорт" in hitl.REJECTED
+
+
 def exporting_workers(log: list):
     """Агенти-заглушки, де report_reviewer «експортує» лише за згодою людини — справжнім interrupt()."""
     workers = make_workers(log)

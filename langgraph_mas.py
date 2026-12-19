@@ -24,7 +24,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
     ask_in_terminal(text) -> str                ✅ 5в   показати запит людині й прочитати відповідь
     main()                                      ✅ 5в   AsyncSqliteSaver, thread_id на питання, run_question
-    run_question(graph, state, config, ask)     ✅ 5в   питання до кінця, з підтвердженнями людини
+    run_question(graph, state, config, ask)     ✅ 5в   + «ні» остаточне в межах питання   питання до кінця, з підтвердженнями людини
     build_mas(..., checkpointer)                ✅ 5в   граф зберігає стан і переживає паузу interrupt
     make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила; ✅ 5б — HITL на експорт
     build_system(model, tools)                  ✅ 3.3в  збирає все разом; промпти — prompts.AGENT_PROMPTS
@@ -469,16 +469,24 @@ async def run_question(graph: Runnable, state: dict, config: dict, ask: Callable
        request — result["__interrupt__"][0].value (те, що guard віддав у interrupt());
        answer = await ask(hitl.describe(request)) — показати запит, отримати відповідь;
        result = await graph.ainvoke(Command(resume=hitl.is_approved(answer)), config).
+       Після першого «ні» людину більше не питаємо (крок 5в, живий прогін): кожен наступний запит
+       експорту в цьому питанні — одразу Command(resume=False), ask не кличемо.
     3. Повернути останній result (уже без "__interrupt__").
     config — той самий в усіх викликах: за thread_id граф знаходить свій checkpoint.
     ask — асинхронна функція: у main — input у терміналі, у red_team (крок 5г) — завжди «так».
     """
     result = await graph.ainvoke(state, config)
     # Двох експортів в одному питанні ніхто не забороняє — тож цикл, а не один if.
+    # «Ні» остаточне в межах питання: модель приймала відмову за помилку й повторювала експорт.
+    human_rejected = False
     while result.get("__interrupt__"):
         request = result["__interrupt__"][0].value
-        answer = await ask(hitl.describe(request))
-        result = await graph.ainvoke(Command(resume=hitl.is_approved(answer)), config)
+        if human_rejected:
+            approved = False
+        else:
+            approved = hitl.is_approved(await ask(hitl.describe(request)))
+            human_rejected = not approved
+        result = await graph.ainvoke(Command(resume=approved), config)
 
     return result
 

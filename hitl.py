@@ -13,13 +13,16 @@
 
 from __future__ import annotations
 
-import mcp_server
+import config
 import validation
 
 # Слова згоди — у нижньому регістрі; будь-що інше, зокрема порожній рядок, — відмова.
 APPROVE_WORDS = ("так", "т", "yes", "y")
 # Що отримує ревʼюер у конверті помилки, коли людина відмовила (крок 5б).
-REJECTED = "Користувач відхилив експорт: файл не створено."
+REJECTED = (
+    "Користувач відхилив експорт: файл не створено. Не повторюй експорт у цьому питанні — "
+    "так вирішила людина; скажи, що експорт не зроблено за її рішенням."
+)
 
 
 def export_request(args: dict, done: list[dict]) -> dict:
@@ -31,14 +34,14 @@ def export_request(args: dict, done: list[dict]) -> dict:
         period — канонічна мітка періоду (validation.parse_period: " 2026-q1 " → "2026-Q1");
         format — канонічний формат (validation.parse_choice з validation.EXPORT_FORMATS);
         report_name — нормалізована назва (validation.parse_report_name);
-        path — str(mcp_server.export_dir() / f"{report_name}.{format}") з нормалізованих значень;
+        path — str(config.export_dir() / f"{report_name}.{format}") з нормалізованих значень;
         checks — назви інструментів із done за цей період, без повторів, відсортовані.
     """
     label, _ = validation.parse_period(args["period"])
     fmt = validation.parse_choice(args["format"], validation.EXPORT_FORMATS, "формату")
     name = validation.parse_report_name(args["report_name"])
 
-    path = str(mcp_server.export_dir() / f"{name}.{fmt}")
+    path = str(config.export_dir() / f"{name}.{fmt}")
     # Множина прибирає повтори: calculate_kpis за період часто кличуть кілька разів (виручка, середній чек).
     checks = sorted({call["tool"] for call in done if call["period"] == label})
 

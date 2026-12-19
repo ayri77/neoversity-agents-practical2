@@ -19,6 +19,9 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+# export_dir — у config: її читає й клієнт (hitl, red_team), а імпорт цього модуля
+# вмикає логування FastMCP на весь процес.
+from config import export_dir
 from envelope import error, ok
 from validation import (
     ANOMALY_METRICS,
@@ -562,16 +565,6 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
             "anomalies": anomalies,
         }
     )
-
-
-def export_dir() -> Path:
-    """Тека експорту: EXPORT_DIR або exports/ поруч із цим файлом (exports/ не комітимо).
-
-    Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
-    Теку не створює: функція відповідає на питання, а не змінює диск.
-    """
-    default_dir = Path(__file__).resolve().parent / "exports"
-    return Path(os.environ.get("EXPORT_DIR", default_dir))
 
 
 def _export_rows(conn: sqlite3.Connection, months: list[str]) -> list[dict]:
