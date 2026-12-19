@@ -96,8 +96,9 @@ class Run:
     cached_tokens: int  # частина input_tokens, узята з кешу
     output_tokens: int
     seconds: float
-    ok: bool  # is_correct
+    ok: bool  # is_correct; після ручного перегляду відповіді — вердикт людини, з поясненням у note
     answer: str
+    note: str = ""  # пише людина в comparison.json, далі — compare.py --report
 
 
 # ============================ Розрахунок ============================
@@ -263,6 +264,13 @@ def report(runs: list[Run], model_name: str) -> str:
                 f"| {question.id} | {framework} | {row['ok']} | {row['calls']:.0f} | {row['input_tokens']:.0f} "
                 f"| {row['output_tokens']:.0f} | {row['seconds']:.1f} | {row['cost']:.4f} |"
             )
+    notes = [run for run in runs if run.note]
+    if notes:
+        lines += [
+            "",
+            "Ручний перегляд відповідей:",
+            *[f"- {run.question}, {run.framework}: {run.note}" for run in notes],
+        ]
     root = config.PROJECT_ROOT
     lines += [
         "",

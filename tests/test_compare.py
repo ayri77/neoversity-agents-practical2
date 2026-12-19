@@ -97,6 +97,12 @@ class TestReport:
         assert "| kpi | crewai | 1/1 |" in text
         assert "| export |" not in text, "питання без прогонів рядка не має"
 
+    def test_human_notes_are_shown(self):
+        runs = [make_run(), make_run(ok=False, note="висновок хибний")]
+        text = compare.report(runs, "gpt-4.1-mini")
+        assert "| kpi | crewai | 1/2 |" in text
+        assert "- kpi, crewai: висновок хибний" in text
+
     def test_code_lines_skip_comments_and_docstrings(self, tmp_path):
         path = tmp_path / "a.py"
         path.write_text(
