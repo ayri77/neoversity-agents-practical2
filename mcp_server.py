@@ -564,7 +564,7 @@ def detect_sales_anomalies(period: str, metric: str) -> str:
     )
 
 
-def _export_dir() -> Path:
+def export_dir() -> Path:
     """Тека експорту: EXPORT_DIR або exports/ поруч із цим файлом (exports/ не комітимо).
 
     Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
@@ -645,7 +645,7 @@ def export_dashboard(report_name: str, format: str, period: str) -> str:
         label, months = parse_period(period)
 
         # Звіт, уже відкритий у Power BI, не можна мовчки замінити.
-        path = _export_dir() / f"{name}.{fmt}"
+        path = export_dir() / f"{name}.{fmt}"
         if path.exists():
             raise ValueError(f"Файл {path.name} уже є в теці експорту, перезапис заборонено: оберіть іншу назву")
 
