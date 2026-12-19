@@ -24,6 +24,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
     ask_in_terminal(text) -> str                ✅ 5в   показати запит людині й прочитати відповідь
     main()                                      ✅ 5в   AsyncSqliteSaver, thread_id на питання, run_question
+    export_rejected(messages) -> bool           ✅ 5в   чи людина відхилила експорт у підграфі
     run_question(graph, state, config, ask)     ✅ 5в   + «ні» остаточне в межах питання   питання до кінця, з підтвердженнями людини
     build_mas(..., checkpointer)                ✅ 5в   граф зберігає стан і переживає паузу interrupt
     make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила; ✅ 5б — HITL на експорт
@@ -110,6 +111,9 @@ class MasState(MessagesState):
     # Кому супервізор востаннє передав роботу в цьому питанні (крок 4.3г): той самий агент із тим
     # самим task поспіль — повтор. main його не передає, тож кожне питання починає без нього.
     agent: str
+    # Людина відхилила експорт у цьому питанні (крок 5в): ставить make_worker, читає supervisor —
+    # і одразу йде в respond. main не передає, тож кожне питання починає з False.
+    export_rejected: bool
 
 
 Decide = Callable[[MasState], Awaitable[Route]]
@@ -146,6 +150,11 @@ async def supervisor(state: MasState, decide: Decide) -> Command:
     Ідучи в respond, лишає в task, навіщо його кличуть: відповісти, перепитати чи сказати,
     що відповідь неповна.
     """
+    # Відмова людини — першою, навіть до ліміту: після «ні» модель за правилом «числа є, експорту
+    # немає» знову кликала ревʼюера (живий прогін 19.12, шість кроків до MAX_HOPS).
+    if state.get("export_rejected"):
+        return Command(goto="respond", update={"task": prompts.EXPORT_REJECTED_TASK})
+
     hops = state.get("hops", 0)
 
     # Ліміт перевіряємо до виклику decide: зайвий виклик моделі нічого б не змінив.
@@ -195,6 +204,27 @@ def successful_calls(messages: list[BaseMessage]) -> list[dict]:
     return tools_done
 
 
+def export_rejected(messages: list[BaseMessage]) -> bool:
+    """Чи людина відхилила експорт у цих повідомленнях підграфа (крок 5в).
+
+    True — є ToolMessage з name "export_dashboard", чий text — конверт помилки саме з
+    hitl.REJECTED: {"status": "error", "error": hitl.REJECTED}. Інші відмови (правило А, allowlist,
+    аргументи), успішний експорт, інші інструменти, текст не JSON — False. Читає make_worker.
+    """
+    # Обидві сторони — через json.loads: формат конверта знає лише envelope.
+    rejection = json.loads(envelope.error(hitl.REJECTED))
+    for message in messages:
+        if not isinstance(message, ToolMessage) or message.name != "export_dashboard":
+            continue
+        try:
+            reply = json.loads(message.text)
+        except json.JSONDecodeError:
+            continue
+        if reply == rejection:
+            return True
+    return False
+
+
 def make_worker(name: str, agent: Runnable) -> Node:
     """Обгорнути підграф агента (build_agent) у вузол графа MAS.
 
@@ -232,6 +262,8 @@ def make_worker(name: str, agent: Runnable) -> Node:
             "messages": [AIMessage(result["messages"][-1].content, name=name)],
             # Увесь список, а не лише нове: у done немає редʼюсера, значення замінюється цілком.
             "done": [*state.get("done", []), *successful_calls(result["messages"])],
+            # Раз виставлена — лишається: "or", а не значення за замовчуванням у get.
+            "export_rejected": state.get("export_rejected", False) or export_rejected(result["messages"]),
         }
 
     return worker

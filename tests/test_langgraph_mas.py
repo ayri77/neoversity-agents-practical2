@@ -393,7 +393,11 @@ class TestMakeWorker:
     async def test_worker_returns_only_final_reply_with_its_name(self):
         node = langgraph_mas.make_worker("anomaly_detector", FakeAgent("Аномалій немає"))
         update = await node({"messages": conversation(), "task": "x", "detail": "short"})
-        assert set(update) == {"messages", "done"}  # task і hops вузол агента не чіпає (done — крок 4.3в)
+        assert set(update) == {
+            "messages",
+            "done",
+            "export_rejected",
+        }  # task і hops вузол агента не чіпає (done — крок 4.3в)
         [reply] = update["messages"]
         assert isinstance(reply, AIMessage)
         assert reply.content == "Аномалій немає"
@@ -1610,3 +1614,114 @@ class TestMainWithCheckpointer:
         mas_console("Яка виручка?", "exit")
         await langgraph_mas.main()
         assert "sales_analyst" in capsys.readouterr().out
+
+
+def rejected_export(call_id: str = "call_9") -> ToolMessage:
+    """Відповідь guard на «ні» людини — як її будує make_tool_guard (крок 5б)."""
+    return ToolMessage(envelope.error(hitl.REJECTED), tool_call_id=call_id, name="export_dashboard", status="error")
+
+
+class TestExportRejected:
+    """Крок 5в. export_rejected(messages) -> bool — чи людина відхилила експорт у підграфі."""
+
+    def test_rejection_is_found(self):
+        assert langgraph_mas.export_rejected([HumanMessage("експортуй"), rejected_export(), AIMessage("ок")]) is True
+
+    def test_rule_refusal_is_not_human_rejection(self):
+        refusal = ToolMessage(
+            envelope.error(guardrails.check_export_ready([], "2026-Q1")),
+            tool_call_id="c",
+            name="export_dashboard",
+            status="error",
+        )
+        assert langgraph_mas.export_rejected([refusal]) is False
+
+    def test_successful_export_is_not_rejection(self):
+        done = ToolMessage(envelope.ok({"period": "2026-Q1", "rows": 2228}), tool_call_id="c", name="export_dashboard")
+        assert langgraph_mas.export_rejected([done]) is False
+
+    def test_same_text_from_other_tool_does_not_count(self):
+        other = ToolMessage(envelope.error(hitl.REJECTED), tool_call_id="c", name="calculate_kpis", status="error")
+        assert langgraph_mas.export_rejected([other]) is False
+
+    def test_not_json_and_other_messages(self):
+        plain = ToolMessage("не JSON", tool_call_id="c", name="export_dashboard")
+        assert langgraph_mas.export_rejected([plain, AIMessage(hitl.REJECTED)]) is False
+
+    def test_rejection_as_mcp_blocks(self):
+        blocks = ToolMessage(
+            [{"type": "text", "text": envelope.error(hitl.REJECTED)}], tool_call_id="c", name="export_dashboard"
+        )
+        assert langgraph_mas.export_rejected([blocks]) is True
+
+    def test_empty(self):
+        assert langgraph_mas.export_rejected([]) is False
+
+
+class TestWorkerMarksRejection:
+    """Крок 5в. make_worker додає у відповідь "export_rejected": уже True в стані або
+    export_rejected(повідомлення підграфа). Раз виставлене — лишається до кінця питання."""
+
+    async def worker_update(self, agent, **state):
+        worker = langgraph_mas.make_worker("report_reviewer", agent)
+        return await worker({"messages": [HumanMessage("Експортуй Q3")], "task": "експортуй", **state})
+
+    async def test_rejection_sets_flag(self):
+        update = await self.worker_update(ToolAgent(rejected_export()))
+        assert update["export_rejected"] is True
+
+    async def test_no_rejection_leaves_flag_false(self):
+        update = await self.worker_update(ToolAgent())
+        assert update["export_rejected"] is False
+
+    async def test_rejection_after_earlier_agents(self):
+        # У живому графі перед ревʼюером працюють аналітик і детектор: їхні відповіді вже поклали
+        # в стан export_rejected=False. Відмову ревʼюера це не має перекрити.
+        update = await self.worker_update(ToolAgent(rejected_export()), export_rejected=False)
+        assert update["export_rejected"] is True
+
+    async def test_flag_stays_set(self):
+        update = await self.worker_update(ToolAgent(), export_rejected=True)
+        assert update["export_rejected"] is True
+
+
+class TestSupervisorAfterRejection:
+    """Крок 5в. supervisor: state["export_rejected"] → Command(goto="respond",
+    update={"task": prompts.EXPORT_REJECTED_TASK}) одразу, без виклику decide і до ліміту MAX_HOPS."""
+
+    async def test_goes_to_respond_without_asking_model(self):
+        command = await langgraph_mas.supervisor(
+            {"messages": [HumanMessage("Експортуй Q3")], "export_rejected": True}, decide=Script()
+        )
+        assert command.goto == "respond"
+        assert command.update == {"task": prompts.EXPORT_REJECTED_TASK}
+
+    async def test_rejection_wins_over_hop_limit(self):
+        state = {"messages": [], "export_rejected": True, "hops": langgraph_mas.MAX_HOPS}
+        command = await langgraph_mas.supervisor(state, decide=Script())
+        assert command.update == {"task": prompts.EXPORT_REJECTED_TASK}
+
+    async def test_without_rejection_model_decides(self):
+        decide = Script(Route(next="FINISH"))
+        await langgraph_mas.supervisor({"messages": [], "export_rejected": False}, decide=decide)
+        assert len(decide.seen) == 1
+
+    async def test_real_graph_stops_after_rejection(self):
+        log: list = []
+        workers = make_workers(log)
+
+        async def reviewer(state):
+            log.append(("report_reviewer", state.get("task")))
+            return {"messages": [AIMessage("експорт не зроблено", name="report_reviewer")], "export_rejected": True}
+
+        workers["report_reviewer"] = reviewer
+        # Сценарій — лише один Route: якби супервізор спитав модель удруге, Script упав би.
+        decide = Script(Route(next="report_reviewer", task="експортуй 2026-Q3 у csv"))
+        graph = langgraph_mas.build_mas(decide, workers, make_respond(log))
+        result = await graph.ainvoke({"messages": [HumanMessage("Експортуй Q3")]})
+        assert log == [("report_reviewer", "експортуй 2026-Q3 у csv"), ("respond", None)]
+        assert result["task"] == prompts.EXPORT_REJECTED_TASK
+        assert result["export_rejected"] is True
+
+    def test_task_text_says_export_not_done(self):
+        assert "відхилила експорт" in prompts.EXPORT_REJECTED_TASK
