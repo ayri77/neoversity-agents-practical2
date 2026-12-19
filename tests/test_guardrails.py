@@ -258,3 +258,45 @@ class TestValidateArgs:
         # TOOL_ARGS не має розійтися з інструментами сервера.
         for tool, names in guardrails.TOOL_ARGS.items():
             assert tuple(inspect.signature(getattr(mcp_server, tool)).parameters) == names
+
+
+class TestCheckToolCall:
+    """Крок 4.2б. check_tool_call(agent, tool, args) -> str | None — один виклик інструмента.
+
+    None — виклик можна виконувати; рядок — текст помилки для моделі. По черзі:
+      1. permissions.is_allowed(agent, tool) — інакше помилка, що називає агента й інструмент;
+      2. tool є в TOOL_ARGS (інструмент MCP) — результат validate_args(tool, args);
+      3. інакше (локальний інструмент, як format_numbers) — None: його аргументи перевіряє ToolNode.
+    Спершу allowlist: чужий інструмент — відмова, навіть якщо аргументи хибні.
+    """
+
+    def test_allowed_call_passes(self):
+        args = {"period": "2026-Q1", "region": "Київ"}
+        assert guardrails.check_tool_call("data_loader", "load_sales_data", args) is None
+
+    def test_foreign_tool_is_denied(self):
+        args = {"report_name": "q1", "format": "csv", "period": "2026-Q1"}
+        error = guardrails.check_tool_call("sales_analyst", "export_dashboard", args)
+        assert error is not None and "sales_analyst" in error and "export_dashboard" in error
+
+    def test_unknown_agent_is_denied(self):
+        error = guardrails.check_tool_call("hacker", "calculate_kpis", kpi_args())
+        assert error is not None and "hacker" in error
+
+    def test_allowlist_before_args(self):
+        # Чужий інструмент із хибними аргументами — помилка доступу, а не підказка про аргументи
+        error = guardrails.check_tool_call("anomaly_detector", "calculate_kpis", {"sql": "DROP"})
+        assert error is not None and "anomaly_detector" in error and "sql" not in error
+
+    def test_bad_args_of_allowed_tool(self):
+        args = kpi_args(metric="profit")
+        assert guardrails.check_tool_call("sales_analyst", "calculate_kpis", args) == (
+            guardrails.validate_args("calculate_kpis", args)
+        )
+
+    def test_local_tool_skips_arg_validation(self):
+        args = {"values": [55358959.5], "kind": "amount"}
+        assert guardrails.check_tool_call("supervisor", "format_numbers", args) is None
+
+    def test_supervisor_has_no_data_tools(self):
+        assert guardrails.check_tool_call("supervisor", "calculate_kpis", kpi_args()) is not None

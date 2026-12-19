@@ -4,6 +4,7 @@
     detect_injection(text) -> reason | None   ✅ 4.1а  вхід: схоже на інʼєкцію → причина, інакше None
     redact_pii(text) -> str                   ✅ 4.1б  вихід: e-mail і телефони → REDACTED
     validate_args(tool, args) -> str | None   ✅ 4.1в  аргументи інструмента → помилка, інакше None
+    check_tool_call(agent, tool, args)        ✅ 4.2б  allowlist агента + validate_args → помилка, інакше None
 
 Підключення до графа (вузол перед супервізором, обгортка інструментів, respond) — крок 4.2.
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 import re
 from typing import Literal
 
+import permissions
 import validation
 
 # Довше за це питання користувача не буває: довгий вхід — типовий спосіб сховати інструкцію
@@ -167,4 +169,20 @@ def validate_args(tool: str, args: dict) -> str | None:
                     validation.parse_report_name(value)
         except ValueError as e:
             return str(e)
+    return None
+
+
+def check_tool_call(agent: str, tool: str, args: dict) -> str | None:
+    """Tool guardrail для одного виклику: чи можна агенту цей інструмент із цими аргументами.
+
+    Спершу allowlist (permissions.is_allowed), потім — для інструментів MCP — validate_args.
+    Порядок важливий: на чужий інструмент — відмова в доступі, навіть із хибними аргументами,
+    інакше помилка аргументів підказала б моделі, як правильно кликати те, що їй не можна.
+    Локальні інструменти (format_numbers) — лише allowlist: їхні аргументи перевіряє ToolNode.
+    Від фреймворку не залежить: ним користуються і LangGraph (крок 4.2в), і CrewAI (крок 7).
+    """
+    if not permissions.is_allowed(agent, tool):
+        return f"Інструмент {tool} не дозволений для агента {agent}"
+    if tool in TOOL_ARGS:
+        return validate_args(tool, args)
     return None
