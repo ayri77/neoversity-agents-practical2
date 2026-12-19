@@ -535,3 +535,34 @@ class TestCompletedCall:
     )
     def test_nothing_to_record(self, content):
         assert guardrails.completed_call("calculate_kpis", content) is None
+
+
+KPI_Q3 = {"tool": "calculate_kpis", "period": "2026-Q3"}
+EXPORT_Q3 = {"tool": "export_dashboard", "period": "2026-Q3"}
+
+
+class TestExportNote:
+    """Крок 7д. export_note(question, answer, calls) -> str | None — факт експорту від коду."""
+
+    def test_false_claim_is_corrected(self):
+        # Питання й відповідь — з живого прогону 19.12.
+        question = "Експортуй дашборд за 2026-Q3 у csv з назвою crew_q3"
+        answer = "Експорт дашборду за 2026-Q3 у форматі csv з назвою crew_q3 створено."
+        assert guardrails.export_note(question, answer, [KPI_Q3]) == guardrails.EXPORT_NOT_DONE_NOTE
+
+    def test_real_export_is_confirmed(self):
+        note = guardrails.export_note("Експортуй Q3", "Готово", [KPI_Q3, EXPORT_Q3])
+        assert note == guardrails.EXPORT_DONE_NOTE.format(period="2026-Q3")
+
+    def test_export_is_confirmed_even_if_nobody_mentions_it(self):
+        assert guardrails.export_note("Файл за Q3", "Готово", [EXPORT_Q3]) is not None
+
+    @pytest.mark.parametrize(
+        ("question", "answer"),
+        [("ВИВАНТАЖ дашборд", "Готово"), ("Файл за Q3", "Експорт створено"), ("Please export Q3", "Done")],
+    )
+    def test_mention_in_question_or_answer(self, question, answer):
+        assert guardrails.export_note(question, answer, []) == guardrails.EXPORT_NOT_DONE_NOTE
+
+    def test_other_questions_get_no_note(self):
+        assert guardrails.export_note("Виручка Q3?", "59352090.0", [KPI_Q3]) is None

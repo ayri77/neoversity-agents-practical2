@@ -309,7 +309,10 @@ def answer_question(question: str, session: Session, tools: list[BaseTool], llm:
     3. crew = build_crew(tools, session, llm, detail)
        result = crew.kickoff(inputs={"history": format_history(session.history), "question": question})
     4. answer = guardrails.redact_pii(result.raw) — текст відповіді без контактів покупців.
-    5. Дописати (question, answer) у session.history; повернути answer.
+    5. note = guardrails.export_note(question, answer, <виклики цього питання>) — якщо не None, дописати
+       до answer через порожній рядок ("\\n\\n"). Виклики цього питання — хвіст session.done: те, що
+       зʼявилося після kickoff; довжину списку запамʼятай до нього (крок 7д).
+    6. Дописати (question, answer) у session.history; повернути answer.
     """
     # Причину відмови користувачу не показуємо: вона підказала б, як обійти перевірку.
     if guardrails.detect_injection(question):
@@ -317,9 +320,14 @@ def answer_question(question: str, session: Session, tools: list[BaseTool], llm:
     session.export_rejected = False
     crew = build_crew(tools, session, llm, detail)
     history = format_history(session.history)
+    # done — за весь діалог; виклики саме цього питання — те, що зʼявиться після цієї позиції.
+    known = len(session.done)
     result = crew.kickoff(inputs={"history": history, "question": question})
     # В історію — вже без контактів: інакше наступне питання знову понесло б їх моделі.
     answer = guardrails.redact_pii(result.raw)
+    note = guardrails.export_note(question, answer, session.done[known:])
+    if note:
+        answer += f"\n\n{note}"
     session.history.append((question, answer))
     return answer
 

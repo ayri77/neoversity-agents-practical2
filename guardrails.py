@@ -290,3 +290,35 @@ def check_kpi_result(content: str) -> str | None:
     if additive and abs(sum(values) - total) > AGGREGATE_TOLERANCE:
         return f"Неузгоджена з 'total' сума для рядків метрики {metric} в періоді {label}"
     return None
+
+
+# --- Чесний звіт про експорт (крок 7д) ---
+
+# Основи слів, за якими export_note розуміє, що в питанні чи відповіді йдеться про експорт.
+EXPORT_WORDS = ("експорт", "вивантаж", "export", "экспорт", "выгруз")
+
+# Два можливі рядки export_note. Пише їх код, тож модель не може ні змінити, ні вигадати результат.
+EXPORT_DONE_NOTE = "Експорт виконано: {period}."
+EXPORT_NOT_DONE_NOTE = "Експорт не виконано: файл не створено."
+
+
+def export_note(question: str, answer: str, calls: list[dict]) -> str | None:
+    """Рядок про експорт для кінця відповіді — з фактів, а не зі слів моделі. Кличе answer_question.
+
+    Живий прогін 19.12: модель написала «експорт створено», хоча export_dashboard ніхто не викликав.
+    Перевірки навколо інструмента такого не бачать: виклику не було.
+
+    calls — успішні виклики саме цього питання, кожен {"tool": ..., "period": ...}.
+    1. Серед calls є export_dashboard → EXPORT_DONE_NOTE з його періодом.
+    2. Немає, але в question або answer трапляється якесь з EXPORT_WORDS (регістр не важить) →
+       EXPORT_NOT_DONE_NOTE.
+    3. Про експорт не йдеться → None.
+    """
+    for call in calls:
+        if call["tool"] == "export_dashboard":
+            return EXPORT_DONE_NOTE.format(period=call["period"])
+    # Чи справді модель збрехала, не вгадуємо: рядок — правда за будь-якого формулювання відповіді.
+    text = f"{question} {answer}".casefold()
+    if any(word in text for word in EXPORT_WORDS):
+        return EXPORT_NOT_DONE_NOTE
+    return None

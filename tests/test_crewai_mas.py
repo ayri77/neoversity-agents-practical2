@@ -337,6 +337,7 @@ class FakeCrew:
 
     def __init__(self, answer: str = "Виручка — 55358959.5"):
         self.answer = answer
+        self.calls: list[dict] = []  # що «агенти» встигли зробити під час kickoff
         self.built: list[tuple] = []
         self.inputs: list[dict] = []
         self.rejected_at_start: list[bool] = []
@@ -349,6 +350,7 @@ class FakeCrew:
     def kickoff(self, inputs):
         self.inputs.append(inputs)
         self.rejected_at_start.append(self.session.export_rejected)
+        self.session.done.extend(self.calls)
         return SimpleNamespace(raw=self.answer)
 
 
@@ -411,6 +413,20 @@ class TestAnswerQuestion:
         self.ask("Експортуй Q1", session)
         assert fake_crew.rejected_at_start == [False]
         assert session.done == CHECKED_Q1
+
+    def test_false_export_claim_gets_note(self, fake_crew):
+        # Експорт був у попередньому питанні — для цього він не рахується.
+        fake_crew.answer = "Експорт створено"
+        session = Session(ask=Person(), done=[{"tool": "export_dashboard", "period": "2026-Q2"}])
+        answer = self.ask("Експортуй Q3", session)
+        assert answer == f"Експорт створено\n\n{guardrails.EXPORT_NOT_DONE_NOTE}"
+        assert session.history == [("Експортуй Q3", answer)], "наступне питання теж має знати правду"
+
+    def test_real_export_gets_note(self, fake_crew):
+        fake_crew.answer = "Готово"
+        fake_crew.calls = [{"tool": "export_dashboard", "period": "2026-Q3"}]
+        answer = self.ask("Експортуй Q3", Session(ask=Person()))
+        assert answer.endswith(guardrails.EXPORT_DONE_NOTE.format(period="2026-Q3"))
 
 
 class TestSalesTools:
