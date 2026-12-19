@@ -1,7 +1,7 @@
 """Human-in-the-Loop для export_dashboard (крок 5): що показати людині й як прочитати її відповідь.
 
 Карта модуля (крок, що її зробить):
-    export_request(args, done) -> dict   ✅ 5а  що саме експортуємо — дані для interrupt()
+    export_request(args, done) -> dict   ✅ 5а  що саме експортуємо — дані для interrupt(); ✅ 5в checks — лише перевірки
     describe(request) -> str             ✅ 5а  текст запиту на підтвердження для терміналу
     is_approved(answer) -> bool          ✅ 5а  чи відповідь людини — згода
     зупинка в make_tool_guard            ✅ 5б  interrupt() після правил, відмова — конверт помилки
@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import config
+import guardrails
 import validation
 
 # Слова згоди — у нижньому регістрі; будь-що інше, зокрема порожній рядок, — відмова.
@@ -35,7 +36,8 @@ def export_request(args: dict, done: list[dict]) -> dict:
         format — канонічний формат (validation.parse_choice з validation.EXPORT_FORMATS);
         report_name — нормалізована назва (validation.parse_report_name);
         path — str(config.export_dir() / f"{report_name}.{format}") з нормалізованих значень;
-        checks — назви інструментів із done за цей період, без повторів, відсортовані.
+        checks — перевірки з done за цей період: лише інструменти з guardrails.EXPORT_PREREQUISITES
+            (не сам export_dashboard, не load_sales_data), без повторів, відсортовані.
     """
     label, _ = validation.parse_period(args["period"])
     fmt = validation.parse_choice(args["format"], validation.EXPORT_FORMATS, "формату")
@@ -43,7 +45,9 @@ def export_request(args: dict, done: list[dict]) -> dict:
 
     path = str(config.export_dir() / f"{name}.{fmt}")
     # Множина прибирає повтори: calculate_kpis за період часто кличуть кілька разів (виручка, середній чек).
-    checks = sorted({call["tool"] for call in done if call["period"] == label})
+    # Лише передумови експорту: після першого експорту в done є й сам export_dashboard (живий прогін 19.12).
+    prerequisites = guardrails.EXPORT_PREREQUISITES
+    checks = sorted({call["tool"] for call in done if call["period"] == label and call["tool"] in prerequisites})
 
     return {
         "tool": "export_dashboard",

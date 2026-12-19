@@ -40,6 +40,7 @@ import langgraph_mas
 import mcp_server
 import permissions
 import prompts
+import validation
 from guardrails import REDACTED
 from langgraph_mas import Route
 
@@ -397,6 +398,7 @@ class TestMakeWorker:
             "messages",
             "done",
             "export_rejected",
+            "exported",
         }  # task і hops вузол агента не чіпає (done — крок 4.3в)
         [reply] = update["messages"]
         assert isinstance(reply, AIMessage)
@@ -1725,3 +1727,109 @@ class TestSupervisorAfterRejection:
 
     def test_task_text_says_export_not_done(self):
         assert "відхилила експорт" in prompts.EXPORT_REJECTED_TASK
+
+
+def successful_export(period: str = "2026-Q3") -> ToolMessage:
+    """Відповідь сервера на успішний експорт — як її бачить підграф (блоками, як від адаптера MCP)."""
+    reply = envelope.ok({"path": f"exports/{period}.csv", "format": "csv", "period": period, "rows": 2228})
+    return ToolMessage([{"type": "text", "text": reply}], tool_call_id="call_8", name="export_dashboard")
+
+
+class TestWorkerMarksExport:
+    """Крок 5в. make_worker додає у відповідь "exported": уже True в стані або серед
+    successful_calls(повідомлення підграфа) є export_dashboard. Раз виставлене — лишається."""
+
+    async def worker_update(self, agent, **state):
+        worker = langgraph_mas.make_worker("report_reviewer", agent)
+        return await worker({"messages": [HumanMessage("Експортуй Q3")], "task": "експортуй", **state})
+
+    async def test_successful_export_sets_flag(self):
+        update = await self.worker_update(ToolAgent(successful_export()))
+        assert update["exported"] is True
+
+    async def test_checks_alone_do_not_set_flag(self):
+        kpi = ToolMessage(kpi_reply(), tool_call_id="c", name="calculate_kpis")
+        update = await self.worker_update(ToolAgent(kpi))
+        assert update["exported"] is False
+
+    async def test_rejected_export_is_not_exported(self):
+        update = await self.worker_update(ToolAgent(rejected_export()))
+        assert update["exported"] is False
+
+    async def test_export_after_earlier_agents(self):
+        update = await self.worker_update(ToolAgent(successful_export()), exported=False)
+        assert update["exported"] is True
+
+    async def test_flag_stays_set(self):
+        update = await self.worker_update(ToolAgent(), exported=True)
+        assert update["exported"] is True
+
+
+class TestSupervisorAfterExport:
+    """Крок 5в. supervisor: state["exported"] → Command(goto="respond",
+    update={"task": prompts.EXPORTED_TASK}) одразу, без decide. Перевірка — після export_rejected."""
+
+    async def test_goes_to_respond_without_asking_model(self):
+        command = await langgraph_mas.supervisor({"messages": [], "exported": True}, decide=Script())
+        assert command.goto == "respond"
+        assert command.update == {"task": prompts.EXPORTED_TASK}
+
+    async def test_without_export_model_decides(self):
+        decide = Script(Route(next="FINISH"))
+        await langgraph_mas.supervisor({"messages": [], "exported": False}, decide=decide)
+        assert len(decide.seen) == 1
+
+    async def test_real_graph_stops_after_export(self):
+        log: list = []
+        workers = make_workers(log)
+
+        async def reviewer(state):
+            log.append(("report_reviewer", state.get("task")))
+            return {"messages": [AIMessage("експортовано", name="report_reviewer")], "exported": True}
+
+        workers["report_reviewer"] = reviewer
+        decide = Script(Route(next="report_reviewer", task="експортуй 2026-Q3 у csv"))
+        graph = langgraph_mas.build_mas(decide, workers, make_respond(log))
+        result = await graph.ainvoke({"messages": [HumanMessage("Експортуй Q3")]})
+        assert log == [("report_reviewer", "експортуй 2026-Q3 у csv"), ("respond", None)]
+        assert result["task"] == prompts.EXPORTED_TASK
+        assert result["exported"] is True
+
+    def test_task_text_says_export_done(self):
+        assert "Експорт виконано" in prompts.EXPORTED_TASK
+
+
+class TestToolGuardExistingFile:
+    """Крок 5в. Файл експорту вже є → guard відмовляє ДО питання людині:
+    refuse(validation.export_exists_error(імʼя файлу)) — сервер однаково відмовив би, питати нема про що.
+    Шлях — з hitl.export_request(args, done)["path"]."""
+
+    async def test_existing_file_is_refused_without_question(self, human, monkeypatch, tmp_path):
+        monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+        (tmp_path / "q1_sales.csv").write_text("date\n", encoding="utf-8")
+        execute = Executor()
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        result = await langgraph_mas.make_tool_guard("report_reviewer")(request, execute)
+        assert human.asked == []
+        assert execute.calls == []
+        assert result.status == "error"
+        assert json.loads(result.content) == {
+            "status": "error",
+            "error": validation.export_exists_error("q1_sales.csv"),
+        }
+
+    async def test_new_file_is_asked(self, human, monkeypatch, tmp_path):
+        monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        await langgraph_mas.make_tool_guard("report_reviewer")(request, Executor())
+        assert len(human.asked) == 1
+
+    async def test_rule_a_still_comes_first(self, human, monkeypatch, tmp_path):
+        monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+        (tmp_path / "q1_sales.csv").write_text("date\n", encoding="utf-8")
+        request = tool_request("export_dashboard", EXPORT_ARGS)
+        result = await langgraph_mas.make_tool_guard("report_reviewer")(request, Executor())
+        assert json.loads(result.content)["error"] == guardrails.check_export_ready([], "2026-Q1")
+
+    def test_server_uses_the_same_text(self):
+        assert validation.export_exists_error("x.csv").startswith("Файл x.csv уже є")

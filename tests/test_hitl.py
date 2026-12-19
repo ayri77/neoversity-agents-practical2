@@ -45,11 +45,20 @@ class TestExportRequest:
 
     def test_checks_only_for_this_period(self, export_dir):
         args = {**ARGS, "period": "2025-Q4"}
-        assert hitl.export_request(args, CHECKED_Q1)["checks"] == ["calculate_kpis", "load_sales_data"]
+        assert hitl.export_request(args, CHECKED_Q1)["checks"] == ["calculate_kpis"]
 
     def test_month_is_not_its_quarter(self, export_dir):
         args = {**ARGS, "period": "2026-03"}
         assert hitl.export_request(args, CHECKED_Q1)["checks"] == []
+
+    def test_only_prerequisites_are_checks(self, export_dir):
+        # Живий прогін 19.12: після першого експорту в «перевірках» зʼявився сам export_dashboard.
+        done = [
+            *CHECKED_Q1,
+            {"tool": "export_dashboard", "period": "2026-Q1"},
+            {"tool": "load_sales_data", "period": "2026-Q1"},
+        ]
+        assert hitl.export_request(ARGS, done)["checks"] == ["calculate_kpis", "detect_sales_anomalies"]
 
     def test_no_checks(self, export_dir):
         assert hitl.export_request(ARGS, [])["checks"] == []

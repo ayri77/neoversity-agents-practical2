@@ -78,3 +78,11 @@ def parse_report_name(report_name: str) -> str:
     if not EXPORT_NAME_PATTERN.fullmatch(name):
         raise ValueError(f"Неприпустима назва звіту: {report_name!r}. Дозволені лише a-z, 0-9, _ і -, до 60 символів")
     return name
+
+
+def export_exists_error(file_name: str) -> str:
+    """Текст відмови, коли файл експорту вже є: його показують і сервер, і guard (крок 5в).
+
+    Один текст на двох — модель отримує ту саму підказку («оберіть іншу назву»), хто б не відмовив.
+    """
+    return f"Файл {file_name} уже є в теці експорту, перезапис заборонено: оберіть іншу назву"

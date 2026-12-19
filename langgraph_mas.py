@@ -24,6 +24,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
     ask_in_terminal(text) -> str                ✅ 5в   показати запит людині й прочитати відповідь
     main()                                      ✅ 5в   AsyncSqliteSaver, thread_id на питання, run_question
+    успішний експорт завершує питання           ✅ 5в   поле exported: worker ставить, supervisor → respond
     export_rejected(messages) -> bool           ✅ 5в   чи людина відхилила експорт у підграфі
     run_question(graph, state, config, ask)     ✅ 5в   + «ні» остаточне в межах питання   питання до кінця, з підтвердженнями людини
     build_mas(..., checkpointer)                ✅ 5в   граф зберігає стан і переживає паузу interrupt
@@ -71,6 +72,7 @@ import envelope
 import guardrails
 import hitl
 import prompts
+import validation
 from langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
 from permissions import tools_for
 
@@ -114,6 +116,9 @@ class MasState(MessagesState):
     # Людина відхилила експорт у цьому питанні (крок 5в): ставить make_worker, читає supervisor —
     # і одразу йде в respond. main не передає, тож кожне питання починає з False.
     export_rejected: bool
+    # Експорт у цьому питанні вже виконано (крок 5в): ставить make_worker, читає supervisor — і одразу
+    # йде в respond. Один експорт на питання; main не передає, тож кожне питання починає з False.
+    exported: bool
 
 
 Decide = Callable[[MasState], Awaitable[Route]]
@@ -154,6 +159,9 @@ async def supervisor(state: MasState, decide: Decide) -> Command:
     # немає» знову кликала ревʼюера (живий прогін 19.12, шість кроків до MAX_HOPS).
     if state.get("export_rejected"):
         return Command(goto="respond", update={"task": prompts.EXPORT_REJECTED_TASK})
+    # Так само після успішного експорту: модель знову кликала ревʼюера, і людину питали вдруге.
+    if state.get("exported"):
+        return Command(goto="respond", update={"task": prompts.EXPORTED_TASK})
 
     hops = state.get("hops", 0)
 
@@ -255,15 +263,18 @@ def make_worker(name: str, agent: Runnable) -> Node:
             "done": [*state.get("done", [])],
         }
         result = await agent.ainvoke(payload)
+        # Успішні виклики цього агента — і для done, і для прапорця exported.
+        calls = successful_calls(result["messages"])
 
         # У спільну розмову — лише фінальна репліка, підписана іменем агента: виклики інструментів
         # лишаються в підграфі, а супервізор і код бачать, хто що сказав.
         return {
             "messages": [AIMessage(result["messages"][-1].content, name=name)],
             # Увесь список, а не лише нове: у done немає редʼюсера, значення замінюється цілком.
-            "done": [*state.get("done", []), *successful_calls(result["messages"])],
+            "done": [*state.get("done", []), *calls],
             # Раз виставлена — лишається: "or", а не значення за замовчуванням у get.
             "export_rejected": state.get("export_rejected", False) or export_rejected(result["messages"]),
+            "exported": state.get("exported", False) or any(call["tool"] == "export_dashboard" for call in calls),
         }
 
     return worker
@@ -434,7 +445,12 @@ def make_tool_guard(agent: str) -> AsyncToolCallWrapper:
                 return refuse(problem)
             # HITL (крок 5б): людину питають лише про експорт, який код уже дозволив. interrupt()
             # зупиняє граф і зберігає запит у checkpoint; після resume повертає рішення людини (bool).
-            approved = interrupt(hitl.export_request(args, done))
+            export_request = hitl.export_request(args, done)
+            # Файл уже є — сервер однаково відмовить (перезапис заборонено), тож людину не питаємо.
+            target = Path(export_request["path"])
+            if target.exists():
+                return refuse(validation.export_exists_error(target.name))
+            approved = interrupt(export_request)
             if not approved:
                 return refuse(hitl.REJECTED)
 

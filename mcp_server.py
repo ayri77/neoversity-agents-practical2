@@ -28,6 +28,7 @@ from validation import (
     EXPORT_FORMATS,
     GROUP_BY_NAMES,
     METRIC_NAMES,
+    export_exists_error,
     parse_choice,
     parse_period,
     parse_report_name,
@@ -640,7 +641,7 @@ def export_dashboard(report_name: str, format: str, period: str) -> str:
         # Звіт, уже відкритий у Power BI, не можна мовчки замінити.
         path = export_dir() / f"{name}.{fmt}"
         if path.exists():
-            raise ValueError(f"Файл {path.name} уже є в теці експорту, перезапис заборонено: оберіть іншу назву")
+            raise ValueError(export_exists_error(path.name))
 
         with closing(_connect()) as conn:
             _ensure_period_in_data(conn, label, months)
