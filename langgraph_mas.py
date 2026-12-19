@@ -22,7 +22,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
-    make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила
+    make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила; ✅ 5б — HITL на експорт
     build_system(model, tools)                  ✅ 3.3в  збирає все разом; промпти — prompts.AGENT_PROMPTS
     main()                                      ✅ 3.3   чат у консолі, як на кроці 2; ✅ 4.3г — переносить done
 
@@ -54,12 +54,13 @@ from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt.tool_node import AsyncToolCallWrapper, ToolCallRequest
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 
 import config
 import envelope
 import guardrails
+import hitl
 import prompts
 from langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
 from permissions import tools_for
@@ -365,6 +366,8 @@ def make_tool_guard(agent: str) -> AsyncToolCallWrapper:
     Доменні правила (крок 4.3б): export_dashboard — лише після KPI й аномалій за той самий період
     (check_export_ready, до виклику); відповідь calculate_kpis без порожніх метрик і з узгодженими
     агрегатами (check_kpi_result, після виклику — модель бачить помилку замість чисел).
+    HITL (крок 5б): дозволений правилами export_dashboard іще чекає згоди людини (interrupt);
+    відмова — конверт помилки hitl.REJECTED, інструмент не викликано.
     agent «вшитий» замиканням: у кожного підграфа свій guard зі своїм allowlist.
     """
 
@@ -383,9 +386,15 @@ def make_tool_guard(agent: str) -> AsyncToolCallWrapper:
         # спершу ловить validate_args, інакше parse_period у check_export_ready впав би.
         elif name == "export_dashboard":
             # done — успішні виклики за сесію; кладе в стан підграфа граф (крок 4.3в).
-            problem = guardrails.check_export_ready(request.state.get("done", []), args["period"])
+            done = request.state.get("done", [])
+            problem = guardrails.check_export_ready(done, args["period"])
             if problem:
                 return refuse(problem)
+            # HITL (крок 5б): людину питають лише про експорт, який код уже дозволив. interrupt()
+            # зупиняє граф і зберігає запит у checkpoint; після resume повертає рішення людини (bool).
+            approved = interrupt(hitl.export_request(args, done))
+            if not approved:
+                return refuse(hitl.REJECTED)
 
         result = await execute(request)
 

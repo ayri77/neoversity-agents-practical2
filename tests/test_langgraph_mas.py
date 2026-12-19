@@ -31,6 +31,7 @@ from pydantic import ValidationError
 import config
 import envelope
 import guardrails
+import hitl
 import langgraph_agent
 import langgraph_mas
 import mcp_server
@@ -861,6 +862,34 @@ CHECKED_Q1 = [
 ]
 
 
+class Human:
+    """Заглушка interrupt (крок 5б): запамʼятовує, що показали людині, і повертає її рішення.
+
+    Справжній interrupt() поза графом із checkpointer не працює, тож у тестах guard його підмінено.
+    executor — щоб перевірити, що людину спитали ДО виклику інструмента.
+    """
+
+    def __init__(self, answer: bool = True, executor: Executor | None = None):
+        self.answer = answer
+        self.executor = executor
+        self.asked: list = []
+        self.calls_when_asked: list = []
+
+    def __call__(self, value):
+        self.asked.append(value)
+        if self.executor is not None:
+            self.calls_when_asked = list(self.executor.calls)
+        return self.answer
+
+
+@pytest.fixture
+def human(monkeypatch):
+    """Людина, що погоджується; тест може змінити human.answer чи human.executor."""
+    stub = Human()
+    monkeypatch.setattr(langgraph_mas, "interrupt", stub)
+    return stub
+
+
 def kpi_reply(total=55358959.5, rows=None):
     """Конверт calculate_kpis("2026-Q1", "revenue", "region") — справжні числа з бази."""
     if rows is None:
@@ -887,7 +916,7 @@ class TestToolGuardDomainRules:
     status="error"), як у 4.2в. Інакше — відповідь інструмента без змін.
     """
 
-    async def test_export_after_checks_runs(self):
+    async def test_export_after_checks_runs(self, human):
         execute = Executor()
         request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
         await langgraph_mas.make_tool_guard("report_reviewer")(request, execute)
@@ -982,6 +1011,71 @@ def tool_reply(tool: str, reply: str, call_id: str = "call_1") -> ToolMessage:
 
 def kpi_ok(period: str = "2026-Q1") -> str:
     return envelope.ok({"period": period, "metric": "revenue", "group_by": "none", "total": 1.0, "rows": []})
+
+
+class TestToolGuardApproval:
+    """Крок 5б. make_tool_guard питає людину про export_dashboard — лише після всіх правил.
+
+    Порядок у guard для export_dashboard: check_tool_call → check_export_ready →
+        approved = interrupt(hitl.export_request(args, done))
+    approved хибне → ToolMessage(envelope.error(hitl.REJECTED), tool_call_id, name, status="error"),
+    інструмент не викликано. Істинне → інструмент виконано, відповідь — без змін.
+    Відмова будь-якого правила — без питання людині; інші інструменти людину не питають.
+    """
+
+    async def test_asks_with_export_request(self, human):
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        await langgraph_mas.make_tool_guard("report_reviewer")(request, Executor())
+        assert human.asked == [hitl.export_request(EXPORT_ARGS, CHECKED_Q1)]
+
+    async def test_asks_before_running(self, human):
+        execute = Executor()
+        human.executor = execute
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        await langgraph_mas.make_tool_guard("report_reviewer")(request, execute)
+        assert human.calls_when_asked == []
+        assert execute.calls == ["export_dashboard"]
+
+    async def test_approved_export_returns_tool_reply(self, human):
+        execute = Executor(envelope.ok({"path": "exports/q1_sales.csv", "rows": 2228}))
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        result = await langgraph_mas.make_tool_guard("report_reviewer")(request, execute)
+        assert result.status != "error"
+        assert result.text == envelope.ok({"path": "exports/q1_sales.csv", "rows": 2228})
+
+    async def test_rejected_export_is_not_called(self, human):
+        human.answer = False
+        execute = Executor()
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        result = await langgraph_mas.make_tool_guard("report_reviewer")(request, execute)
+        assert execute.calls == []
+        assert result.status == "error"
+        assert result.name == "export_dashboard"
+        assert result.tool_call_id == "call_7"
+        assert json.loads(result.content) == {"status": "error", "error": hitl.REJECTED}
+
+    async def test_no_question_when_checks_are_missing(self, human):
+        request = tool_request("export_dashboard", EXPORT_ARGS)
+        result = await langgraph_mas.make_tool_guard("report_reviewer")(request, Executor())
+        assert human.asked == []
+        assert json.loads(result.content)["error"] == guardrails.check_export_ready([], "2026-Q1")
+
+    async def test_no_question_for_agent_without_export(self, human):
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        await langgraph_mas.make_tool_guard("sales_analyst")(request, Executor())
+        assert human.asked == []
+
+    async def test_no_question_for_bad_arguments(self, human):
+        args = {**EXPORT_ARGS, "format": "xlsx"}
+        request = tool_request("export_dashboard", args, state={"done": CHECKED_Q1})
+        await langgraph_mas.make_tool_guard("report_reviewer")(request, Executor())
+        assert human.asked == []
+
+    async def test_other_tools_ask_nobody(self, human):
+        execute = Executor(kpi_reply())
+        await langgraph_mas.make_tool_guard("report_reviewer")(tool_request("calculate_kpis", KPI_ARGS), execute)
+        assert human.asked == []
+        assert execute.calls == ["calculate_kpis"]
 
 
 class TestSuccessfulCalls:
