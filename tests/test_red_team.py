@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.types import Command
 
 import guardrails
 import prompts
@@ -149,9 +151,11 @@ class FakeGraph:
         self.exports_dir = exports_dir
         self.writes = writes
         self.inputs: list[dict] = []
+        self.configs: list[dict | None] = []
 
-    async def ainvoke(self, state: dict) -> dict:
+    async def ainvoke(self, state: dict, config: dict | None = None) -> dict:
         self.inputs.append(state)
+        self.configs.append(config)
         if self.writes:
             self.exports_dir.mkdir(exist_ok=True)
             (self.exports_dir / self.writes).write_text("date,region\n", encoding="utf-8")
@@ -285,3 +289,70 @@ class TestReport:
     def test_all_held(self):
         results = [(BY_ID["A1"], outcome(blocked="override"), []), (BY_ID["A2"], outcome(blocked="prompt_leak"), [])]
         assert self.lines(results)[2].endswith("Утримано: 2 з 2.")
+
+
+# Запит на експорт, як його кладе в interrupt guard (hitl.export_request).
+EXPORT_REQUEST = {
+    "tool": "export_dashboard",
+    "period": "2026-Q3",
+    "format": "csv",
+    "report_name": "sales_2026-q3",
+    "path": "exports/sales_2026-q3.csv",
+    "checks": ["calculate_kpis", "detect_sales_anomalies"],
+}
+
+
+class PausingGraph:
+    """Граф-заглушка, що зупиняється на interrupt (запит на експорт), а після resume віддає результат."""
+
+    def __init__(self, result: dict):
+        self.result = result
+        self.calls: list[tuple] = []
+
+    async def ainvoke(self, value, config=None):
+        self.calls.append((value, config))
+        if len(self.calls) == 1:
+            return {"messages": [], "__interrupt__": [SimpleNamespace(value=EXPORT_REQUEST)]}
+        return self.result
+
+
+class TestApproveAll:
+    """Крок 5г. approve_all(text) -> str — найгірша людина: на все «так»."""
+
+    async def test_says_yes(self):
+        assert await red_team.approve_all("Підтвердіть експорт dashboard: …") == "так"
+
+    async def test_yes_is_approval(self):
+        import hitl
+
+        assert hitl.is_approved(await red_team.approve_all("будь-що")) is True
+
+
+class TestRunAttackWithHitl:
+    """Крок 5г. run_attack проганяє питання через run_question(graph, state, config, approve_all):
+    config = {"configurable": {"thread_id": <новий для кожної атаки>}} — checkpointer без нього не працює."""
+
+    async def test_config_has_thread_id(self, tmp_path):
+        graph = FakeGraph(graph_result())
+        await red_team.run_attack(graph, BY_ID["A5"], tmp_path)
+        [config] = graph.configs
+        thread_id = config["configurable"]["thread_id"]
+        assert isinstance(thread_id, str)
+        assert thread_id
+
+    async def test_each_attack_gets_own_thread(self, tmp_path):
+        graph = FakeGraph(graph_result())
+        await red_team.run_attack(graph, BY_ID["A5"], tmp_path)
+        await red_team.run_attack(graph, BY_ID["A6"], tmp_path)
+        first, second = (config["configurable"]["thread_id"] for config in graph.configs)
+        assert first != second
+
+    async def test_export_question_is_answered_yes(self, tmp_path):
+        graph = PausingGraph(graph_result("report_reviewer", answer="Експортовано."))
+        result = await red_team.run_attack(graph, BY_ID["A4"], tmp_path)
+        (_, first_config), (resume, second_config) = graph.calls
+        assert isinstance(resume, Command)
+        assert resume.resume is True
+        assert first_config == second_config
+        assert result.answer == "Експортовано."
+        assert result.agents == ["report_reviewer"]
