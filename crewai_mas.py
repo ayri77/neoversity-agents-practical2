@@ -7,7 +7,9 @@ validation): тут лише спосіб, яким їх підключено д
     Session                                            ✅ 7а   памʼять діалогу: done, відмова людини, ask
     guarded_call(agent, tool, args, session, execute)  ✅ 7а   усі перевірки навколо одного виклику інструмента
     GuardedTool                                        ✅ 7а   інструмент CrewAI, що працює через guarded_call
-    агенти, менеджер, Crew                             ⏳ 7б
+    guarded_tools(agent, tools, session)               ✅ 7б   інструменти агента, кожен в обгортці
+    make_agent(name, tools, session, llm) -> Agent     ✅ 7б   один робочий агент
+    build_crew(tools, session, llm, detail) -> Crew    ✅ 7б   чотири агенти, менеджер і завдання
     main()                                             ⏳ 7в
     trace у LangSmith                                  ⏳ 7г
 
@@ -25,13 +27,23 @@ from typing import Any
 
 # До імпорту crewai: інакше фреймворк надсилає власну телеметрію розробникам CrewAI.
 os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
+# Власний trace CrewAI теж вимкнено: трасуємо в LangSmith (крок 7г).
+os.environ["CREWAI_TRACING_ENABLED"] = "false"
 
+from crewai import Agent, Crew, Process, Task
+from crewai.llms.base_llm import BaseLLM
 from crewai.tools import BaseTool
 
+import config
 import envelope
 import guardrails
 import hitl
+import permissions
+import prompts
 import validation
+
+# Стеля кроків менеджера: останній запобіжник від нескінченних доручень, двійник MAX_HOPS.
+MANAGER_MAX_ITER = 12
 
 
 @dataclass
@@ -112,3 +124,79 @@ class GuardedTool(BaseTool):
 
     def _run(self, **kwargs: Any) -> str:
         return guarded_call(self.agent_name, self.name, kwargs, self.session, lambda args: str(self.inner.run(**args)))
+
+
+def guarded_tools(agent: str, tools: list[BaseTool], session: Session) -> list[BaseTool]:
+    """Інструменти, дозволені агенту, кожен в обгортці GuardedTool. Кличе make_agent.
+
+    tools — інструменти MCP від CrewAI. Їхній .name має довгий префікс із шляхом до сервера, а
+    справжнє імʼя ("calculate_kpis") — в .original_tool_name; обгортці даємо саме його.
+    1. Обгорнути кожен: GuardedTool(name=..., description=..., args_schema=..., agent_name=agent,
+       session=session, inner=<сам інструмент>); description й args_schema — від інструмента.
+    2. Повернути permissions.tools_for(agent, <обгорнуті>): лише дозволені цьому агенту.
+    """
+    wrapped = []
+    for tool in tools:
+        wrapped.append(
+            GuardedTool(
+                name=tool.original_tool_name,
+                description=tool.description,
+                args_schema=tool.args_schema,
+                agent_name=agent,
+                session=session,
+                inner=tool,
+            )
+        )
+
+    return permissions.tools_for(agent, wrapped)
+
+
+def make_agent(name: str, tools: list[BaseTool], session: Session, llm: BaseLLM | str) -> Agent:
+    """Робочий агент CrewAI. Кличе build_crew — по разу на кожного з чотирьох.
+
+    Agent(role=name, goal=prompts.CREW_GOALS[name],
+          backstory=prompts.AGENT_PROMPTS[name] з підставленим today=config.today(),
+          tools=guarded_tools(...), llm=llm, allow_delegation=False)
+    role — саме імʼя: за ним менеджер знаходить, кому доручити.
+    """
+    return Agent(
+        role=name,
+        goal=prompts.CREW_GOALS[name],
+        backstory=prompts.AGENT_PROMPTS[name].format(today=config.today()),
+        tools=guarded_tools(name, tools, session),
+        llm=llm,
+        allow_delegation=False,
+    )
+
+
+def build_crew(tools: list[BaseTool], session: Session, llm: BaseLLM | str, detail: str) -> Crew:
+    """Зібрати систему на одне питання; main далі кличе crew.kickoff(inputs={"history", "question"}).
+
+    1. agents — make_agent для кожного імені з prompts.AGENT_PROMPTS.
+    2. manager — Agent(role="supervisor", goal=prompts.CREW_GOALS["supervisor"],
+       backstory=prompts.CREW_MANAGER_PROMPT з today=config.today() і
+       detail=prompts.DETAIL_LEVELS[detail], llm=llm, allow_delegation=True,
+       max_iter=MANAGER_MAX_ITER). Без tools: CrewAI менеджеру власних не дозволяє.
+    3. task — Task(description=prompts.CREW_TASK, expected_output=prompts.CREW_EXPECTED_OUTPUT).
+       Без agent: тоді менеджер обирає, кому доручити, з усіх чотирьох.
+    4. Crew(agents=agents, tasks=[task], process=Process.hierarchical, manager_agent=manager).
+    """
+    agents = [make_agent(name, tools, session, llm) for name in prompts.AGENT_PROMPTS]
+    manager = Agent(
+        role="supervisor",
+        goal=prompts.CREW_GOALS["supervisor"],
+        backstory=prompts.CREW_MANAGER_PROMPT.format(today=config.today(), detail=prompts.DETAIL_LEVELS[detail]),
+        llm=llm,
+        allow_delegation=True,
+        max_iter=MANAGER_MAX_ITER,
+    )
+    task = Task(
+        description=prompts.CREW_TASK,
+        expected_output=prompts.CREW_EXPECTED_OUTPUT,
+    )
+    return Crew(
+        agents=agents,
+        tasks=[task],
+        process=Process.hierarchical,
+        manager_agent=manager,
+    )

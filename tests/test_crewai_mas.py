@@ -6,12 +6,17 @@ import json
 from typing import Any
 
 import pytest
+from crewai import Process
+from crewai.llms.base_llm import BaseLLM
 from crewai.tools import BaseTool
 
+import config
 import crewai_mas
 import envelope
 import guardrails
 import hitl
+import permissions
+import prompts
 import validation
 from crewai_mas import GuardedTool, Session
 
@@ -203,3 +208,118 @@ class TestGuardedTool:
         tool, inner = self.make("data_loader", Session(ask=Person()))
         assert "не дозволений" in problem_of(tool.run(**KPI_ARGS))
         assert inner.calls == []
+
+
+# ============================ Крок 7б ============================
+
+
+class McpTool(BaseTool):
+    """Інструмент, як його віддає CrewAI з MCP: довге name, справжнє імʼя — в original_tool_name."""
+
+    original_tool_name: str
+    reply: str = KPI_OK
+
+    def _run(self, period: str, metric: str = "", group_by: str = "") -> str:
+        return self.reply
+
+
+def mcp_tools() -> list[BaseTool]:
+    names = ["load_sales_data", "calculate_kpis", "detect_sales_anomalies", "export_dashboard"]
+    return [McpTool(name=f"c_python_exe_{name}", description=f"Опис {name}", original_tool_name=name) for name in names]
+
+
+class ScriptedLLM(BaseLLM):
+    """Модель-заглушка: віддає заготовлені відповіді по порядку й перевіряє, хто саме питає."""
+
+    script: list[tuple[str, str]]
+
+    def call(self, messages, *args, **kwargs):
+        role, reply = self.script.pop(0)
+        text = messages if isinstance(messages, str) else " ".join(str(m["content"]) for m in messages)
+        assert f"You are {role}." in text
+        return reply
+
+    def supports_function_calling(self) -> bool:
+        return False
+
+
+def scripted(*script: tuple[str, str]) -> ScriptedLLM:
+    return ScriptedLLM(model="scripted", script=list(script))
+
+
+class TestGuardedTools:
+    """Крок 7б. guarded_tools(agent, tools, session) — дозволені інструменти в обгортках."""
+
+    @pytest.mark.parametrize("agent", list(prompts.AGENT_PROMPTS))
+    def test_only_allowed_tools_with_real_names(self, agent):
+        tools = crewai_mas.guarded_tools(agent, mcp_tools(), Session(ask=Person()))
+        assert {tool.name for tool in tools} == permissions.TOOL_PERMISSIONS[agent]
+        assert all(isinstance(tool, GuardedTool) for tool in tools)
+
+    def test_wrapper_keeps_tool_details_and_session(self):
+        session, tools = Session(ask=Person()), mcp_tools()
+        [tool] = crewai_mas.guarded_tools("sales_analyst", tools, session)
+        assert tool.agent_name == "sales_analyst"
+        assert tool.session is session
+        assert tool.inner is tools[1]
+        assert "Опис calculate_kpis" in tool.description
+        assert list(tool.args_schema.model_fields) == ["period", "metric", "group_by"]
+
+
+class TestMakeAgent:
+    """Крок 7б. make_agent(name, tools, session, llm) -> Agent."""
+
+    def test_fields(self):
+        agent = crewai_mas.make_agent("sales_analyst", mcp_tools(), Session(ask=Person()), scripted())
+        assert agent.role == "sales_analyst"
+        assert agent.goal == prompts.CREW_GOALS["sales_analyst"]
+        assert agent.backstory == prompts.AGENT_PROMPTS["sales_analyst"].format(today=config.today())
+        assert [tool.name for tool in agent.tools] == ["calculate_kpis"]
+        assert agent.allow_delegation is False
+        # Agent мовчки ігнорує невідомі імена параметрів, тож перевіряємо, що поле справді задано.
+        assert "allow_delegation" in agent.model_fields_set
+
+
+class TestBuildCrew:
+    """Крок 7б. build_crew(tools, session, llm, detail) -> Crew."""
+
+    @pytest.fixture(autouse=True)
+    def storage(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("CREWAI_STORAGE_DIR", str(tmp_path / "crew"))
+
+    def test_team(self):
+        crew = crewai_mas.build_crew(mcp_tools(), Session(ask=Person()), scripted(), "short")
+        assert crew.process == Process.hierarchical
+        assert [agent.role for agent in crew.agents] == list(prompts.AGENT_PROMPTS)
+
+    def test_manager(self):
+        manager = crewai_mas.build_crew(mcp_tools(), Session(ask=Person()), scripted(), "detailed").manager_agent
+        assert manager.role == "supervisor"
+        assert manager.goal == prompts.CREW_GOALS["supervisor"]
+        assert prompts.DETAIL_LEVELS["detailed"] in manager.backstory
+        assert str(config.today()) in manager.backstory
+        assert manager.allow_delegation is True
+        assert manager.max_iter == crewai_mas.MANAGER_MAX_ITER
+        assert not manager.tools
+
+    def test_task_has_no_fixed_agent(self):
+        [task] = crewai_mas.build_crew(mcp_tools(), Session(ask=Person()), scripted(), "short").tasks
+        assert task.agent is None
+        assert task.description == prompts.CREW_TASK
+        assert task.expected_output == prompts.CREW_EXPECTED_OUTPUT
+
+    def test_manager_delegates_and_tool_goes_through_guard(self):
+        # Увесь шлях справжнім Crew: менеджер → аналітик → інструмент → аналітик → менеджер.
+        order = {"task": "Виручка за 2026-Q1", "context": "немає", "coworker": "sales_analyst"}
+        llm = scripted(
+            ("supervisor", f"Thought: a\nAction: delegate_work_to_coworker\nAction Input: {json.dumps(order)}"),
+            ("sales_analyst", f"Thought: b\nAction: calculate_kpis\nAction Input: {json.dumps(KPI_ARGS)}"),
+            ("sales_analyst", "Thought: c\nFinal Answer: виручка 2026-Q1: 55358959.5"),
+            ("supervisor", "Thought: d\nFinal Answer: Виручка — 55358959.5"),
+        )
+        session = Session(ask=Person())
+        crew = crewai_mas.build_crew(mcp_tools(), session, llm, "short")
+        result = crew.kickoff(inputs={"history": "", "question": "Виручка за Q1?"})
+        assert result.raw == "Виручка — 55358959.5"
+        assert session.done == [{"tool": "calculate_kpis", "period": "2026-Q1"}]
+        assert llm.script == []
