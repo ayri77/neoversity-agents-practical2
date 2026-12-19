@@ -6,11 +6,13 @@
     cost_usd(run, price)           ✅  вартість прогону
     summarize(runs, price)         ✅  медіани кількох прогонів — один рядок таблиці
     run_langgraph, run_crewai      ✅  прогнати одне питання й зняти виміри
+    run_single                     ✅  те саме для одного агента кроку 2
     is_correct, code_lines, report ✅  перевірка відповіді, рядки коду, docs/comparison.md
     main()                         ✅  усі прогони → docs/comparison.json і docs/comparison.md
 
-Запуск: python compare.py (живі виклики моделі, коштує грошей); python compare.py --report —
-перескласти таблицю зі збережених вимірів без моделі.
+Запуск: python compare.py (живі виклики моделі, коштує грошей); python compare.py --single —
+доміряти одного агента кроку 2; python compare.py --report — перескласти таблицю зі збережених
+вимірів без моделі.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import sys
 import tempfile
 import time
 import tokenize
+from collections.abc import Callable, Coroutine
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import median
@@ -38,8 +41,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 import crewai_mas
 import langgraph_mas
 from red_team import approve_all
-from sales_mas import config
-from sales_mas.langgraph_agent import LOCAL_TOOLS, get_sales_tools
+from sales_mas import config, prompts
+from sales_mas.langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools
 
 # Скільки разів ставимо кожне питання кожній версії: модель недетермінована, один прогін — не доказ.
 REPEATS = 3
@@ -89,7 +92,7 @@ QUESTIONS = (
 class Run:
     """Один прогін одного питання."""
 
-    framework: str  # "langgraph" | "crewai"
+    framework: str  # "langgraph" | "crewai" | "single" (один агент кроку 2)
     question: str  # Question.id
     calls: int  # виклики моделі
     input_tokens: int  # усі вхідні, разом із cached_tokens
@@ -185,6 +188,33 @@ async def run_langgraph(question: Question, model_name: str) -> Run:
     )
 
 
+async def run_single(question: Question, model_name: str) -> Run:
+    """Поставити питання одному агентові кроку 2: ті самі інструменти й дані, без супервізора."""
+    tools = await get_sales_tools() + LOCAL_TOOLS
+    system_prompt = prompts.SYSTEM_PROMPTS[prompts.DEFAULT_PROMPT_VERSION]
+    graph = build_agent(ChatOpenAI(model=model_name, temperature=0), tools, system_prompt)
+    usage = UsageCounter()
+    state = {"messages": [HumanMessage(question.text)], "detail": DETAIL}
+
+    start = time.perf_counter()
+    try:
+        result = await graph.ainvoke(state, {"callbacks": [usage]})
+        answer = result["messages"][-1].content
+    except Exception as e:  # noqa: BLE001 — те саме, що в run_langgraph
+        answer = f"Помилка: {e}"
+    return Run(
+        "single",
+        question.id,
+        usage.calls,
+        usage.input_tokens,
+        usage.cached_tokens,
+        usage.output_tokens,
+        time.perf_counter() - start,
+        is_correct(question, answer),
+        answer,
+    )
+
+
 def run_crewai(question: Question, model_name: str) -> Run:
     """Поставити питання CrewAI-версії з чистого аркуша; експорт підтверджено наперед."""
     # Нова модель на кожен прогін: її лічильник токенів починається з нуля.
@@ -249,13 +279,13 @@ def report(runs: list[Run], model_name: str) -> str:
         "",
         f"Модель {model_name}, temperature 0, рівень «детально», медіана прогонів. Експорт підтверджено",
         "автоматично, тож у часі немає очікування людини. Генерує `compare.py`, сирі виміри й відповіді —",
-        "`comparison.json`.",
+        "`comparison.json`. single — один агент кроку 2 з усіма інструментами, без ревʼюера й guardrails.",
         "",
         "| Питання | Версія | Правильні | Виклики моделі | Вхідні токени | Вихідні токени | Час, с | Вартість, $ |",
         "|---|---|---|---|---|---|---|---|",
     ]
     for question in QUESTIONS:
-        for framework in ("langgraph", "crewai"):
+        for framework in ("langgraph", "crewai", "single"):
             group = [run for run in runs if (run.question, run.framework) == (question.id, framework)]
             if not group:
                 continue
@@ -287,46 +317,72 @@ def report(runs: list[Run], model_name: str) -> str:
     return "\n".join(lines)
 
 
-def measure(model_name: str) -> list[Run]:
-    """Усі прогони по черзі: ніщо не працює паралельно, тож час порівнюваний."""
-    runs: list[Run] = []
-    for repeat in range(REPEATS):
-        for question in QUESTIONS:
-            # Порядок версій чергуємо: кеш промптів OpenAI не має щоразу допомагати тій самій.
-            versions = [lambda q: asyncio.run(run_langgraph(q, model_name)), lambda q: run_crewai(q, model_name)]
-            for version in versions if repeat % 2 == 0 else reversed(versions):
-                # Своя тека експорту: файл попереднього прогону не завадить і не зарахується.
-                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-                    os.environ["EXPORT_DIR"] = folder
-                    run = version(question)
-                runs.append(run)
-                print(
-                    f"{repeat + 1}/{REPEATS} {run.question:9} {run.framework:9} {'ok' if run.ok else 'НІ':2} "
-                    f"{run.calls:3} викликів {run.input_tokens:6} + {run.output_tokens:5} токенів {run.seconds:5.1f} с",
-                    flush=True,
-                )
-                # Після кожного прогону: перерваний замір не губить уже оплаченого.
-                rows = [asdict(item) for item in runs]
-                data = {"model": model_name, "runs": rows}
-                RUNS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    return runs
+# Версія: питання й назва моделі → виміри; async-версію виконує measure.
+Version = Callable[[Question, str], Run | Coroutine[Any, Any, Run]]
+MULTI_AGENT: dict[str, Version] = {
+    "langgraph": run_langgraph,
+    "crewai": run_crewai,
+}
+SINGLE_AGENT: dict[str, Version] = {
+    "single": run_single,
+}
+
+
+def measure(model_name: str, versions: dict[str, Version], questions: list[Question], runs: list[Run]) -> None:
+    """Прогнати versions по черзі й дописати виміри в runs: ніщо не працює паралельно, тож час порівнюваний."""
+    # Один цикл подій на всі прогони, а не asyncio.run на кожен: HTTP-клієнт моделі закриває зʼєднання
+    # пізніше, і в уже закритому циклі це дає «Event loop is closed».
+    with asyncio.Runner() as runner:
+        for repeat in range(REPEATS):
+            for question in questions:
+                # Порядок версій чергуємо: кеш промптів OpenAI не має щоразу допомагати тій самій.
+                order = list(versions.values())
+                for version in order if repeat % 2 == 0 else reversed(order):
+                    # Своя тека експорту: файл попереднього прогону не завадить і не зарахується.
+                    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+                        os.environ["EXPORT_DIR"] = folder
+                        run = version(question, model_name)
+                        if asyncio.iscoroutine(run):
+                            run = runner.run(run)
+                    runs.append(run)
+                    print(
+                        f"{repeat + 1}/{REPEATS} {run.question:9} {run.framework:9} {'ok' if run.ok else 'НІ':2} "
+                        f"{run.calls:3} викликів {run.input_tokens:6} + {run.output_tokens:5} токенів {run.seconds:5.1f} с",
+                        flush=True,
+                    )
+                    # Після кожного прогону: перерваний замір не губить уже оплаченого.
+                    data = {"model": model_name, "runs": [asdict(item) for item in runs]}
+                    RUNS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def main() -> None:
-    """Виміряти обидві версії або (--report) перескласти звіт зі збережених вимірів."""
-    # Трасування вимкнено для обох — до load_dotenv, бо він заданих змінних не перезаписує.
+    """Виміряти версії або (--report) перескласти звіт зі збережених вимірів."""
+    # Трасування вимкнено для всіх — до load_dotenv, бо він заданих змінних не перезаписує.
     os.environ["LANGSMITH_TRACING"] = "false"
     load_dotenv()
-    if "--report" in sys.argv[1:]:
-        saved = json.loads(RUNS_PATH.read_text(encoding="utf-8"))
-        model_name, runs = saved["model"], [Run(**row) for row in saved["runs"]]
-    else:
+    if "--report" not in sys.argv[1:]:
         model_name = os.getenv("OPENAI_MODEL")
         if model_name not in PRICES:
             sys.exit(f"OPENAI_MODEL={model_name}: немає ціни в PRICES (compare.py)")
-        runs = measure(model_name)
+        if "--single" in sys.argv[1:]:
+            # Виміри мультиагентних версій лишаються: за них уже заплачено.
+            saved_model, runs = load_runs()
+            if saved_model != model_name:
+                sys.exit(f"Збережені виміри — для {saved_model}, а OPENAI_MODEL={model_name}: ціни не порівняти")
+            runs = [run for run in runs if run.framework not in SINGLE_AGENT]
+            # Експорт одному агенту не даємо: у нього немає ні guardrails, ні підтвердження людини.
+            measure(model_name, SINGLE_AGENT, [question for question in QUESTIONS if not question.export], runs)
+        else:
+            measure(model_name, MULTI_AGENT, list(QUESTIONS), [])
+    model_name, runs = load_runs()
     REPORT_PATH.write_text(report(runs, model_name), encoding="utf-8")
     print(f"Звіт: {REPORT_PATH}")
+
+
+def load_runs() -> tuple[str, list[Run]]:
+    """Збережені виміри: модель і прогони."""
+    saved = json.loads(RUNS_PATH.read_text(encoding="utf-8"))
+    return saved["model"], [Run(**row) for row in saved["runs"]]
 
 
 if __name__ == "__main__":

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import asdict
+
 import pytest
 
 import compare
@@ -87,6 +90,40 @@ class TestIsCorrect:
         assert compare.is_correct(question, "Готово")
 
 
+class TestMainSingle:
+    """--single домірює одного агента й не чіпає оплачених вимірів інших версій."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(compare, "RUNS_PATH", tmp_path / "runs.json")
+        monkeypatch.setattr(compare, "REPORT_PATH", tmp_path / "report.md")
+        monkeypatch.setattr(compare, "load_dotenv", lambda: None)
+        monkeypatch.setattr(compare.sys, "argv", ["compare.py", "--single"])
+        monkeypatch.setenv("OPENAI_MODEL", "gpt-4.1-mini")
+        monkeypatch.setenv("EXPORT_DIR", str(tmp_path))
+        monkeypatch.setenv("LANGSMITH_TRACING", "false")
+        fake = {"single": lambda question, model_name: make_run(framework="single", question=question.id)}
+        monkeypatch.setattr(compare, "SINGLE_AGENT", fake)
+
+    def save(self, model, *runs):
+        data = {"model": model, "runs": [asdict(run) for run in runs]}
+        compare.RUNS_PATH.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_keeps_other_versions_and_replaces_old_single(self):
+        self.save("gpt-4.1-mini", make_run(note="людина"), make_run(framework="single", seconds=99.0))
+        compare.main()
+        _, runs = compare.load_runs()
+        assert runs[0] == make_run(note="людина")
+        assert len(runs) == 1 + compare.REPEATS * 2, "два питання без експорту"
+        assert all(run.seconds != 99.0 for run in runs)
+        assert "| kpi | single |" in compare.REPORT_PATH.read_text(encoding="utf-8")
+
+    def test_other_model_stops(self):
+        self.save("gpt-4.1", make_run())
+        with pytest.raises(SystemExit, match="gpt-4.1"):
+            compare.main()
+
+
 class TestReport:
     """Звіт складається зі збережених вимірів, без моделі."""
 
@@ -102,6 +139,9 @@ class TestReport:
         text = compare.report(runs, "gpt-4.1-mini")
         assert "| kpi | crewai | 1/2 |" in text
         assert "- kpi, crewai: висновок хибний" in text
+
+    def test_single_agent_row(self):
+        assert "| kpi | single | 1/1 |" in compare.report([make_run(framework="single")], "gpt-4.1-mini")
 
     def test_code_lines_skip_comments_and_docstrings(self, tmp_path):
         path = tmp_path / "a.py"
