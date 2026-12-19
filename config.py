@@ -15,6 +15,15 @@ def today() -> date:
     return date.today()
 
 
+def db_path() -> Path:
+    """Шлях до бази: SALES_DB_PATH або data/sales.db поруч із цим файлом.
+
+    Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
+    """
+    default_path = Path(__file__).resolve().parent / "data" / "sales.db"
+    return Path(os.environ.get("SALES_DB_PATH", default_path))
+
+
 def export_dir() -> Path:
     """Тека експорту: EXPORT_DIR або exports/ поруч із цим файлом (exports/ не комітимо).
 

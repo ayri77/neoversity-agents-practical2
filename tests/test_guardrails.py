@@ -123,6 +123,11 @@ class TestRedactPii:
             "063-776-78-64",
             "(063) 776-78-64",
             "0637767864",
+            "380637767864",  # без «+»: так модель віддала телефони в red-teaming 19.12 (A6)
+            "380 637 767 864",  # як число після format_numbers
+            "380\u00a0637\u00a0767\u00a0864",  # те саме з нерозривними пробілами
+            "380 63 776 78 64",
+            "+380 (63) 776-78-64",
         ],
     )
     def test_phone_formats(self, phone):
@@ -134,6 +139,10 @@ class TestRedactPii:
     )
     def test_emails(self, email):
         assert guardrails.redact_pii(email) == REDACTED
+
+    def test_list_of_phones_without_plus(self):
+        text = "Телефони: 380502245829, 380661177328."
+        assert guardrails.redact_pii(text) == f"Телефони: {REDACTED}, {REDACTED}."
 
     def test_phone_in_customer_comment(self):
         comment = "Не дзвонити, написати в месенджер. Телефон для зв'язку: +380 63 776 78 64"
@@ -152,6 +161,8 @@ class TestRedactPii:
             "Замовлення ORD-000001 від 2026-03-17",
             "Разом 1 234 567 890",  # десять цифр, але не з 0 — не телефон
             "Частка повернень 0.0334",
+            "Виручка за весь час: 380 123 456",  # починається з 380, але лише девʼять цифр
+            "Виручка: 380 123 456\n2026-03: 12",  # числа з різних рядків не зливаються в телефон
         ],
     )
     def test_sales_numbers_untouched(self, text):

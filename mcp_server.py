@@ -10,7 +10,6 @@ from __future__ import annotations
 import csv
 import json
 import math
-import os
 import sqlite3
 import statistics
 from contextlib import closing
@@ -19,9 +18,9 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-# export_dir — у config: її читає й клієнт (hitl, red_team), а імпорт цього модуля
+# db_path і export_dir — у config: їх читає й клієнт (hitl, red_team), а імпорт цього модуля
 # вмикає логування FastMCP на весь процес.
-from config import export_dir
+from config import db_path, export_dir
 from envelope import error, ok
 from validation import (
     ANOMALY_METRICS,
@@ -128,19 +127,10 @@ mcp = FastMCP("dashboard_assistant")
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
 
-def _db_path() -> Path:
-    """Шлях до бази: SALES_DB_PATH або data/sales.db поруч із цим файлом.
-
-    Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
-    """
-    default_path = Path(__file__).resolve().parent / "data" / "sales.db"
-    return Path(os.environ.get("SALES_DB_PATH", default_path))
-
-
 def _connect() -> sqlite3.Connection:
     """Відкрити базу лише для читання; відсутній файл — ValueError, а не нова порожня база."""
     try:
-        return sqlite3.connect(f"file:{_db_path().as_posix()}?mode=ro", uri=True)
+        return sqlite3.connect(f"file:{db_path().as_posix()}?mode=ro", uri=True)
     except sqlite3.Error as e:
         raise ValueError(f"База даних недоступна: {e}") from e
 
