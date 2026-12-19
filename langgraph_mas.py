@@ -21,7 +21,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
-    make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента
+    make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила
     build_system(model, tools)                  ✅ 3.3в  збирає все разом; промпти — prompts.AGENT_PROMPTS
     main()                                      ✅ 3.3   чат у консолі, як на кроці 2
 
@@ -314,16 +314,39 @@ def make_tool_guard(agent: str) -> AsyncToolCallWrapper:
     guardrails.check_tool_call і або виконує інструмент (await execute(request)), або повертає
     помилку в конверті envelope — тому ж, яким помиляється сервер, тож правила помилок із
     промпта агента діють і тут. Чужий інструмент чи хибні аргументи до MCP так і не доходять.
+    Доменні правила (крок 4.3б): export_dashboard — лише після KPI й аномалій за той самий період
+    (check_export_ready, до виклику); відповідь calculate_kpis без порожніх метрик і з узгодженими
+    агрегатами (check_kpi_result, після виклику — модель бачить помилку замість чисел).
     agent «вшитий» замиканням: у кожного підграфа свій guard зі своїм allowlist.
     """
 
     async def guard(request: ToolCallRequest, execute) -> ToolMessage:
         call = request.tool_call  # {"name", "args", "id"} — як їх видала модель
         name, args, call_id = call["name"], call["args"], call["id"]
+
+        def refuse(problem: str) -> ToolMessage:
+            # Відмова будь-якого guardrail — у конверті сервера, з id виклику, на який відповідає.
+            return ToolMessage(envelope.error(problem), tool_call_id=call_id, name=name, status="error")
+
         problem = guardrails.check_tool_call(agent, name, args)
         if problem:
-            return ToolMessage(envelope.error(problem), tool_call_id=call_id, name=name, status="error")
-        return await execute(request)
+            return refuse(problem)
+        # Лише після check_tool_call: чужому агенту — відмова в доступі, а хибний період
+        # спершу ловить validate_args, інакше parse_period у check_export_ready впав би.
+        elif name == "export_dashboard":
+            # done — успішні виклики цього питання; кладе в стан підграфа граф (крок 4.3в).
+            problem = guardrails.check_export_ready(request.state.get("done", []), args["period"])
+            if problem:
+                return refuse(problem)
+
+        result = await execute(request)
+
+        if name == "calculate_kpis":
+            # text, а не content: адаптер MCP кладе в content список блоків, text склеює рядок.
+            problem = guardrails.check_kpi_result(result.text)
+            if problem:
+                return refuse(problem)
+        return result
 
     return guard
 

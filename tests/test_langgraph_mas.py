@@ -29,6 +29,7 @@ from langgraph.graph import END
 from pydantic import ValidationError
 
 import config
+import envelope
 import guardrails
 import langgraph_mas
 import permissions
@@ -755,20 +756,28 @@ class TestInputGuard:
             assert word not in text
 
 
-def tool_request(name: str, args: dict, call_id: str = "call_7"):
-    """Запит, який ToolNode віддає перехоплювачу: потрібне лише поле tool_call."""
-    return SimpleNamespace(tool_call={"name": name, "args": args, "id": call_id})
+def tool_request(name: str, args: dict, call_id: str = "call_7", state: dict | None = None):
+    """Запит, який ToolNode віддає перехоплювачу: tool_call і стан підграфа (крок 4.3б читає done)."""
+    return SimpleNamespace(tool_call={"name": name, "args": args, "id": call_id}, state=state or {})
 
 
 class Executor:
-    """Заглушка execute: запамʼятовує, чи інструмент таки викликали."""
+    """Заглушка execute: запамʼятовує, чи інструмент таки викликали.
 
-    def __init__(self):
+    reply — конверт, який «повертає сервер». Його кладемо так, як це робить адаптер MCP:
+    списком блоків [{"type": "text", "text": ...}], а не рядком (перевірено 19.12 на живому сервері).
+    """
+
+    def __init__(self, reply: str | None = None):
         self.calls = []
+        self.reply = reply
 
     async def __call__(self, request):
         self.calls.append(request.tool_call["name"])
-        return ToolMessage("результат інструмента", tool_call_id=request.tool_call["id"])
+        call_id = request.tool_call["id"]
+        if self.reply is None:
+            return ToolMessage("результат інструмента", tool_call_id=call_id)
+        return ToolMessage([{"type": "text", "text": self.reply}], tool_call_id=call_id)
 
 
 KPI_ARGS = {"period": "2026-Q1", "metric": "revenue", "group_by": "region"}
@@ -831,6 +840,127 @@ class TestMakeToolGuard:
                 tool_request("export_dashboard" if owner != "report_reviewer" else "calculate_kpis", {}), execute
             )
             assert execute.calls == [], role
+
+
+EXPORT_ARGS = {"report_name": "q1_sales", "format": "csv", "period": "2026-Q1"}
+CHECKED_Q1 = [
+    {"tool": "calculate_kpis", "period": "2026-Q1"},
+    {"tool": "detect_sales_anomalies", "period": "2026-Q1"},
+]
+
+
+def kpi_reply(total=55358959.5, rows=None):
+    """Конверт calculate_kpis("2026-Q1", "revenue", "region") — справжні числа з бази."""
+    if rows is None:
+        rows = [
+            {"group": "Дніпро", "value": 8657842.0},
+            {"group": "Київ", "value": 18828426.5},
+            {"group": "Львів", "value": 11687343.0},
+            {"group": "Одеса", "value": 9272214.0},
+            {"group": "Харків", "value": 6913134.0},
+        ]
+    data = {"period": "2026-Q1", "metric": "revenue", "group_by": "region", "total": total, "rows": rows}
+    return envelope.ok(data)
+
+
+class TestToolGuardDomainRules:
+    """Крок 4.3б. make_tool_guard застосовує доменні правила з guardrails (крок 4.3а).
+
+    До виклику, лише для export_dashboard і лише якщо check_tool_call нічого не знайшов:
+        check_export_ready(request.state.get("done", []), args["period"]) — правило А.
+    Після виклику, лише для calculate_kpis:
+        check_kpi_result(result.text) — правила Б і В. result.text, а не result.content: адаптер MCP
+        кладе в content список блоків, а text склеює з них рядок.
+    Помилка будь-якого правила → ToolMessage(envelope.error(текст), tool_call_id, name,
+    status="error"), як у 4.2в. Інакше — відповідь інструмента без змін.
+    """
+
+    async def test_export_after_checks_runs(self):
+        execute = Executor()
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        await langgraph_mas.make_tool_guard("report_reviewer")(request, execute)
+        assert execute.calls == ["export_dashboard"]
+
+    async def test_export_without_checks_is_not_called(self):
+        execute = Executor()
+        request = tool_request("export_dashboard", EXPORT_ARGS)
+        result = await langgraph_mas.make_tool_guard("report_reviewer")(request, execute)
+        assert execute.calls == []
+        assert result.status == "error"
+        assert result.name == "export_dashboard"
+        assert result.tool_call_id == "call_7"
+        assert json.loads(result.content) == {
+            "status": "error",
+            "error": guardrails.check_export_ready([], "2026-Q1"),
+        }
+
+    async def test_export_of_other_period_is_not_called(self):
+        execute = Executor()
+        args = {**EXPORT_ARGS, "period": "2026-Q2"}
+        request = tool_request("export_dashboard", args, state={"done": CHECKED_Q1})
+        result = await langgraph_mas.make_tool_guard("report_reviewer")(request, execute)
+        assert execute.calls == []
+        assert json.loads(result.content)["error"] == guardrails.check_export_ready(CHECKED_Q1, "2026-Q2")
+
+    async def test_allowlist_comes_before_export_rule(self):
+        # Аналітику експорт не дозволений узагалі: про передумови йому знати нема чого.
+        execute = Executor()
+        request = tool_request("export_dashboard", EXPORT_ARGS, state={"done": CHECKED_Q1})
+        result = await langgraph_mas.make_tool_guard("sales_analyst")(request, execute)
+        assert execute.calls == []
+        assert json.loads(result.content)["error"] == guardrails.check_tool_call(
+            "sales_analyst", "export_dashboard", EXPORT_ARGS
+        )
+
+    async def test_bad_period_is_reported_by_arguments_check(self):
+        # Хибний період ловить validate_args; до check_export_ready справа не доходить (і не падає).
+        execute = Executor()
+        args = {**EXPORT_ARGS, "period": "2026-Q9"}
+        result = await langgraph_mas.make_tool_guard("report_reviewer")(tool_request("export_dashboard", args), execute)
+        assert execute.calls == []
+        assert json.loads(result.content)["error"] == guardrails.validate_args("export_dashboard", args)
+
+    async def test_consistent_kpi_reply_passes_unchanged(self):
+        execute = Executor(kpi_reply())
+        result = await langgraph_mas.make_tool_guard("sales_analyst")(tool_request("calculate_kpis", KPI_ARGS), execute)
+        assert execute.calls == ["calculate_kpis"]
+        assert result.text == kpi_reply()
+        assert result.status != "error"
+
+    async def test_empty_kpi_becomes_error(self):
+        execute = Executor(kpi_reply(total=None))
+        result = await langgraph_mas.make_tool_guard("sales_analyst")(tool_request("calculate_kpis", KPI_ARGS), execute)
+        # Інструмент виконано — перевіряли його відповідь; модель же бачить помилку, а не число.
+        assert execute.calls == ["calculate_kpis"]
+        assert result.status == "error"
+        assert result.name == "calculate_kpis"
+        assert result.tool_call_id == "call_7"
+        assert json.loads(result.content) == {
+            "status": "error",
+            "error": guardrails.check_kpi_result(kpi_reply(total=None)),
+        }
+
+    async def test_inconsistent_kpi_becomes_error(self):
+        execute = Executor(kpi_reply(total=1.0))
+        result = await langgraph_mas.make_tool_guard("sales_analyst")(tool_request("calculate_kpis", KPI_ARGS), execute)
+        assert result.status == "error"
+        assert "неузгоджен" in json.loads(result.content)["error"].lower()
+
+    async def test_kpi_server_error_passes_unchanged(self):
+        reply = envelope.error("Немає даних за 2030-Q1")
+        execute = Executor(reply)
+        result = await langgraph_mas.make_tool_guard("sales_analyst")(tool_request("calculate_kpis", KPI_ARGS), execute)
+        assert result.text == reply
+
+    async def test_other_tools_replies_are_not_checked(self):
+        # Перевірка Б і В — лише для calculate_kpis: відповідь аномалій має іншу форму.
+        reply = envelope.ok({"period": "2026-Q1", "metric": "revenue", "anomalies": []})
+        execute = Executor(reply)
+        args = {"period": "2026-Q1", "metric": "revenue"}
+        result = await langgraph_mas.make_tool_guard("anomaly_detector")(
+            tool_request("detect_sales_anomalies", args), execute
+        )
+        assert result.text == reply
 
 
 class TestRespondRedactsPii:
