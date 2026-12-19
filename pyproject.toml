@@ -34,4 +34,4 @@ line-length = 120
 extend-exclude = ["docs"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["sales_mas", "mcp_server", "langgraph_mas", "crewai_mas", "red_team"]
+known-first-party = ["sales_mas", "mcp_server", "langgraph_mas", "crewai_mas", "red_team", "compare"]
