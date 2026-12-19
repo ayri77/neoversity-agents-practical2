@@ -26,6 +26,7 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import InjectedState, ToolNode
+from langgraph.prebuilt.tool_node import AsyncToolCallWrapper
 from mcp.client.stdio import get_default_environment
 
 import config
@@ -134,11 +135,19 @@ def route(state: AgentState) -> str:
     return END
 
 
-def build_agent(model: BaseChatModel, tools: list[BaseTool], system_prompt: str) -> Runnable:
+def build_agent(
+    model: BaseChatModel,
+    tools: list[BaseTool],
+    system_prompt: str,
+    tool_guard: AsyncToolCallWrapper | None = None,
+) -> Runnable:
     """Зібрати граф ReAct: модель → (інструменти → модель)* → кінець.
 
     system_prompt — шаблон із {today} і {detail}. Яку версію взяти, вирішує той, хто збирає граф:
     сам граф про версії й налаштування нічого не знає.
+    tool_guard — перехоплювач кожного виклику інструмента (крок 4.2в): ToolNode віддає йому
+    запит і функцію виконання, а він вирішує, кликати інструмент чи повернути помилку.
+    Без нього (крок 2) інструменти виконуються одразу.
     """
     # Без інструментів модель просто відповідала б текстом, і помилка проявилася б лише в розмові.
     if not tools:
@@ -149,7 +158,7 @@ def build_agent(model: BaseChatModel, tools: list[BaseTool], system_prompt: str)
     # Граф збираємо вручну, а не create_react_agent: кроки 3 і 5 додають власні вузли й гілки.
     builder = StateGraph(AgentState)
     builder.add_node("agent", partial(agent, llm=model_with_tools, system_prompt=system_prompt))
-    builder.add_node("tools", ToolNode(tools))
+    builder.add_node("tools", ToolNode(tools, awrap_tool_call=tool_guard))
 
     builder.add_edge(START, "agent")
     builder.add_conditional_edges("agent", route, ["tools", END])

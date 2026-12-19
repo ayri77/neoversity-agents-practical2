@@ -21,6 +21,7 @@ decide, workers і respond передаються в build_mas ззовні: у 
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу
+    make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента
     build_system(model, tools)                  ✅ 3.3в  збирає все разом; промпти — prompts.AGENT_PROMPTS
     main()                                      ✅ 3.3   чат у консолі, як на кроці 2
 
@@ -45,15 +46,17 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt.tool_node import AsyncToolCallWrapper, ToolCallRequest
 from langgraph.types import Command
 from pydantic import BaseModel
 
 import config
+import envelope
 import guardrails
 import prompts
 from langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
@@ -300,6 +303,27 @@ def make_respond(agent: Runnable) -> Node:
     return respond
 
 
+def make_tool_guard(agent: str) -> AsyncToolCallWrapper:
+    """Перехоплювач викликів інструментів для агента agent: tool guardrail під час роботи.
+
+    ToolNode кличе guard(request, execute) замість інструмента. guard питає
+    guardrails.check_tool_call і або виконує інструмент (await execute(request)), або повертає
+    помилку в конверті envelope — тому ж, яким помиляється сервер, тож правила помилок із
+    промпта агента діють і тут. Чужий інструмент чи хибні аргументи до MCP так і не доходять.
+    agent «вшитий» замиканням: у кожного підграфа свій guard зі своїм allowlist.
+    """
+
+    async def guard(request: ToolCallRequest, execute) -> ToolMessage:
+        call = request.tool_call  # {"name", "args", "id"} — як їх видала модель
+        name, args, call_id = call["name"], call["args"], call["id"]
+        problem = guardrails.check_tool_call(agent, name, args)
+        if problem:
+            return ToolMessage(envelope.error(problem), tool_call_id=call_id, name=name, status="error")
+        return await execute(request)
+
+    return guard
+
+
 def build_system(model: BaseChatModel, tools: list[BaseTool]) -> Runnable:
     """Зібрати всю систему: чотири агенти зі своїми інструментами, супервізор і відповідь.
 
@@ -311,12 +335,16 @@ def build_system(model: BaseChatModel, tools: list[BaseTool]) -> Runnable:
         # Підграф кроку 2: модель + лише дозволені агенту інструменти + його промпт.
         # Увага: report_reviewer отримує export_dashboard, а ворота HITL перед ним додає лише крок 5.
         # Доти від експорту без згоди стримує тільки промпт супервізора («лише на явне прохання»).
-        agent = build_agent(model, tools_for(name, tools), prompts.AGENT_PROMPTS[name])
+        agent = build_agent(
+            model, tools_for(name, tools), prompts.AGENT_PROMPTS[name], tool_guard=make_tool_guard(name)
+        )
         workers[name] = make_worker(name, agent)
 
     # Фінальна відповідь — теж підграф кроку 2: format_numbers — інструмент, тож потрібен цикл
     # «модель → інструмент → модель». Інструменти — супервізора: за таблицею дозволів лише format_numbers.
-    responder = build_agent(model, tools_for("supervisor", tools), prompts.RESPOND_PROMPT)
+    responder = build_agent(
+        model, tools_for("supervisor", tools), prompts.RESPOND_PROMPT, tool_guard=make_tool_guard("supervisor")
+    )
 
     return build_mas(make_decide(model), workers, make_respond(responder))
 

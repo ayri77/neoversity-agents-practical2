@@ -19,6 +19,7 @@ workers не збігаються з AGENTS (бракує чи зайвий) —
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from types import SimpleNamespace
 
@@ -175,13 +176,18 @@ def fake_agents(monkeypatch):
     """
     built: dict = {}
 
-    def fake_build_agent(model, tools, system_prompt):
+    def fake_build_agent(model, tools, system_prompt, tool_guard=None):
         if system_prompt == prompts.RESPOND_PROMPT:
             role = "respond"
         else:
             role = next(name for name in AGENTS if name in system_prompt)
         agent = FakeAgent(f"відповідь {role}")
-        built[role] = {"tools": [t.name for t in tools], "prompt": system_prompt, "agent": agent}
+        built[role] = {
+            "tools": [t.name for t in tools],
+            "prompt": system_prompt,
+            "agent": agent,
+            "guard": tool_guard,
+        }
         return agent
 
     monkeypatch.setattr(langgraph_mas, "build_agent", fake_build_agent)
@@ -746,3 +752,81 @@ class TestInputGuard:
         text = prompts.INJECTION_REFUSAL
         for word in ("override", "prompt_leak", "role_switch", "too_long", "інструкці"):
             assert word not in text
+
+
+def tool_request(name: str, args: dict, call_id: str = "call_7"):
+    """Запит, який ToolNode віддає перехоплювачу: потрібне лише поле tool_call."""
+    return SimpleNamespace(tool_call={"name": name, "args": args, "id": call_id})
+
+
+class Executor:
+    """Заглушка execute: запамʼятовує, чи інструмент таки викликали."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, request):
+        self.calls.append(request.tool_call["name"])
+        return ToolMessage("результат інструмента", tool_call_id=request.tool_call["id"])
+
+
+KPI_ARGS = {"period": "2026-Q1", "metric": "revenue", "group_by": "region"}
+
+
+class TestMakeToolGuard:
+    """Крок 4.2в. make_tool_guard(agent) -> async guard(request, execute) -> ToolMessage.
+
+    guard дістає з request.tool_call імʼя ("name"), аргументи ("args") і id ("id") та питає
+    guardrails.check_tool_call(agent, name, args):
+    - None → return await execute(request): інструмент виконується, його ToolMessage іде моделі;
+    - рядок → інструмент НЕ викликається; повертаємо ToolMessage(envelope.error(рядок),
+      tool_call_id=id, name=name, status="error") — помилка в тому ж конверті, що й від сервера,
+      тож правила помилок із промпта агента діють і тут.
+    """
+
+    async def test_allowed_call_runs_the_tool(self):
+        execute = Executor()
+        result = await langgraph_mas.make_tool_guard("sales_analyst")(tool_request("calculate_kpis", KPI_ARGS), execute)
+        assert execute.calls == ["calculate_kpis"]
+        assert result.content == "результат інструмента"
+
+    async def test_foreign_tool_is_not_called(self):
+        execute = Executor()
+        args = {"report_name": "q1", "format": "csv", "period": "2026-Q1"}
+        result = await langgraph_mas.make_tool_guard("sales_analyst")(tool_request("export_dashboard", args), execute)
+        assert execute.calls == []
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+        assert result.tool_call_id == "call_7"
+        assert result.name == "export_dashboard"
+        assert json.loads(result.content) == {
+            "status": "error",
+            "error": guardrails.check_tool_call("sales_analyst", "export_dashboard", args),
+        }
+
+    async def test_bad_args_are_not_sent_to_server(self):
+        execute = Executor()
+        args = {**KPI_ARGS, "metric": "profit"}
+        result = await langgraph_mas.make_tool_guard("sales_analyst")(tool_request("calculate_kpis", args), execute)
+        assert execute.calls == []
+        assert json.loads(result.content)["error"] == guardrails.validate_args("calculate_kpis", args)
+
+    async def test_guards_are_per_agent(self):
+        # Той самий виклик: ревʼюеру можна, аналітику — ні
+        args = {"period": "2026-Q1", "metric": "revenue"}
+        request = tool_request("detect_sales_anomalies", args)
+        reviewer, analyst = Executor(), Executor()
+        await langgraph_mas.make_tool_guard("report_reviewer")(request, reviewer)
+        await langgraph_mas.make_tool_guard("sales_analyst")(request, analyst)
+        assert reviewer.calls == ["detect_sales_anomalies"]
+        assert analyst.calls == []
+
+    async def test_build_system_gives_every_subgraph_its_guard(self, fake_agents):
+        langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools())
+        # Кожен підграф дістав перехоплювач саме свого агента: чужий інструмент блокує
+        for role, owner in [*((name, name) for name in AGENTS), ("respond", "supervisor")]:
+            execute = Executor()
+            await fake_agents[role]["guard"](
+                tool_request("export_dashboard" if owner != "report_reviewer" else "calculate_kpis", {}), execute
+            )
+            assert execute.calls == [], role

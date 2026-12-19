@@ -21,6 +21,7 @@ from datetime import date
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
 from pydantic import Field
 
 import config
@@ -554,3 +555,44 @@ class TestFormatNumbersTool:
         console(model, "exit")
         await langgraph_agent.main()
         assert set(model.bound_tools) == TOOL_NAMES | set(local)
+
+
+class TestToolGuard:
+    """Крок 4.2в. build_agent(..., tool_guard=...) віддає перехоплювач у ToolNode.
+
+    Перехоплювач отримує (request, execute): request.tool_call — {"name", "args", "id"} від моделі;
+    await execute(request) — виконати інструмент. Повертає ToolMessage, яке побачить модель.
+    """
+
+    async def test_guard_can_block_a_call(self):
+        calls = []
+
+        @tool
+        def calculate_kpis(period: str, metric: str, group_by: str) -> str:
+            """Порахувати показник."""
+            calls.append(period)
+            return "справжній результат"
+
+        async def block_all(request, execute):
+            return ToolMessage("заблоковано", tool_call_id=request.tool_call["id"], status="error")
+
+        model = scripted(
+            call("calculate_kpis", {"period": "2026-Q1", "metric": "revenue", "group_by": "none"}), AIMessage("готово")
+        )
+        agent = langgraph_agent.build_agent(model, [calculate_kpis], TEMPLATE, tool_guard=block_all)
+        result = await agent.ainvoke({"messages": [HumanMessage("виручка?")], "detail": "short"})
+        assert calls == []  # інструмент так і не викликали
+        assert [m.content for m in result["messages"] if isinstance(m, ToolMessage)] == ["заблоковано"]
+
+    async def test_without_guard_tool_runs(self):
+        @tool
+        def calculate_kpis(period: str, metric: str, group_by: str) -> str:
+            """Порахувати показник."""
+            return "справжній результат"
+
+        model = scripted(
+            call("calculate_kpis", {"period": "2026-Q1", "metric": "revenue", "group_by": "none"}), AIMessage("готово")
+        )
+        agent = langgraph_agent.build_agent(model, [calculate_kpis], TEMPLATE)
+        result = await agent.ainvoke({"messages": [HumanMessage("виручка?")], "detail": "short"})
+        assert [m.content for m in result["messages"] if isinstance(m, ToolMessage)] == ["справжній результат"]
