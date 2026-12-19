@@ -25,7 +25,9 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END
+from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
 import config
@@ -1346,3 +1348,133 @@ class TestRespondRedactsPii:
         result = await langgraph_mas.make_respond(agent)(state)
         assert len(result["messages"]) == 1
         assert state["messages"] == answered_question()
+
+
+# ======================= Підтвердження людини в графі (крок 5в) =======================
+
+EXPORT_REQUEST = {
+    "tool": "export_dashboard",
+    "period": "2026-Q1",
+    "format": "csv",
+    "report_name": "q1_sales",
+    "path": "exports/q1_sales.csv",
+    "checks": ["calculate_kpis", "detect_sales_anomalies"],
+}
+CONFIG = {"configurable": {"thread_id": "питання-1"}}
+
+
+class ScriptedGraph:
+    """Граф-заглушка для run_question: віддає заготовлені результати й запамʼятовує виклики."""
+
+    def __init__(self, *results: dict):
+        self.results = list(results)
+        self.calls: list[tuple] = []
+
+    async def ainvoke(self, value, config):
+        self.calls.append((value, config))
+        return self.results.pop(0)
+
+
+def paused(request=EXPORT_REQUEST) -> dict:
+    """Результат графа, що зупинився на interrupt — як його віддає LangGraph."""
+    return {"messages": [], "__interrupt__": [SimpleNamespace(value=request)]}
+
+
+FINAL = {"messages": [AIMessage("Готово.")], "done": []}
+
+
+class Person:
+    """Людина-заглушка для ask: відповідає за сценарієм і запамʼятовує, що їй показали."""
+
+    def __init__(self, *answers: str):
+        self.answers = list(answers)
+        self.shown: list[str] = []
+
+    async def __call__(self, text: str) -> str:
+        self.shown.append(text)
+        return self.answers.pop(0)
+
+
+class TestRunQuestion:
+    """Крок 5в. run_question(graph, state, config, ask) -> dict — питання до кінця, з підтвердженнями."""
+
+    async def test_no_pause_means_one_call(self):
+        graph, person = ScriptedGraph(FINAL), Person()
+        state = {"messages": [HumanMessage("Виручка Q1?")], "detail": "short", "done": []}
+        result = await langgraph_mas.run_question(graph, state, CONFIG, person)
+        assert result == FINAL
+        assert graph.calls == [(state, CONFIG)]
+        assert person.shown == []
+
+    async def test_pause_shows_request_to_person(self):
+        graph, person = ScriptedGraph(paused(), FINAL), Person("так")
+        await langgraph_mas.run_question(graph, {"messages": []}, CONFIG, person)
+        assert person.shown == [hitl.describe(EXPORT_REQUEST)]
+
+    async def test_approval_resumes_with_true(self):
+        graph = ScriptedGraph(paused(), FINAL)
+        result = await langgraph_mas.run_question(graph, {"messages": []}, CONFIG, Person("Так"))
+        resume, config = graph.calls[1]
+        assert isinstance(resume, Command)
+        assert resume.resume is True
+        assert config == CONFIG
+        assert result == FINAL
+
+    async def test_rejection_resumes_with_false(self):
+        graph = ScriptedGraph(paused(), FINAL)
+        await langgraph_mas.run_question(graph, {"messages": []}, CONFIG, Person("ні"))
+        assert graph.calls[1][0].resume is False
+
+    async def test_every_pause_is_asked(self):
+        q2 = {**EXPORT_REQUEST, "period": "2026-Q2", "path": "exports/q2_sales.csv"}
+        graph, person = ScriptedGraph(paused(), paused(q2), FINAL), Person("так", "ні")
+        result = await langgraph_mas.run_question(graph, {"messages": []}, CONFIG, person)
+        assert person.shown == [hitl.describe(EXPORT_REQUEST), hitl.describe(q2)]
+        assert [call[0].resume for call in graph.calls[1:]] == [True, False]
+        assert result == FINAL
+
+
+def exporting_workers(log: list):
+    """Агенти-заглушки, де report_reviewer «експортує» лише за згодою людини — справжнім interrupt()."""
+    workers = make_workers(log)
+
+    async def reviewer(state):
+        approved = interrupt(EXPORT_REQUEST)
+        log.append(("report_reviewer", approved))
+        text = "експортовано" if approved else "експорт відхилено"
+        return {"messages": [AIMessage(text, name="report_reviewer")]}
+
+    workers["report_reviewer"] = reviewer
+    return workers
+
+
+class TestCheckpointer:
+    """Крок 5в. build_mas(..., checkpointer=None) і build_system(..., checkpointer=None):
+    граф компілюється з checkpointer — без нього interrupt() не має куди зберегти паузу."""
+
+    def test_build_mas_keeps_checkpointer(self):
+        saver = InMemorySaver()
+        graph = langgraph_mas.build_mas(Script(), make_workers([]), make_respond([]), checkpointer=saver)
+        assert graph.checkpointer is saver
+
+    def test_build_mas_without_checkpointer(self):
+        graph = langgraph_mas.build_mas(Script(), make_workers([]), make_respond([]))
+        assert graph.checkpointer is None
+
+    def test_build_system_passes_checkpointer(self, fake_agents):
+        saver = InMemorySaver()
+        graph = langgraph_mas.build_system(model=analyst_then_finish(), tools=stub_tools(), checkpointer=saver)
+        assert graph.checkpointer is saver
+
+    @pytest.mark.parametrize(("answer", "approved"), [("так", True), ("ні", False)])
+    async def test_real_graph_pauses_and_resumes(self, answer, approved):
+        log: list = []
+        decide = Script(Route(next="report_reviewer", task="експортуй 2026-Q1 у csv"), Route(next="FINISH"))
+        graph = langgraph_mas.build_mas(decide, exporting_workers(log), make_respond(log), checkpointer=InMemorySaver())
+        person = Person(answer)
+        state = {"messages": [HumanMessage("Експортуй Q1")], "detail": "short", "done": []}
+        result = await langgraph_mas.run_question(graph, state, CONFIG, person)
+        assert person.shown == [hitl.describe(EXPORT_REQUEST)]
+        assert log == [("report_reviewer", approved), ("respond", None)]
+        assert result["messages"][-1].content == "Фінальна відповідь"
+        assert "__interrupt__" not in result

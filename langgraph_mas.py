@@ -22,6 +22,8 @@ decide, workers і respond передаються в build_mas ззовні: у 
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
+    run_question(graph, state, config, ask)     ✅ 5в   питання до кінця, з підтвердженнями людини
+    build_mas(..., checkpointer)                ✅ 5в   граф зберігає стан і переживає паузу interrupt
     make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила; ✅ 5б — HITL на експорт
     build_system(model, tools)                  ✅ 3.3в  збирає все разом; промпти — prompts.AGENT_PROMPTS
     main()                                      ✅ 3.3   чат у консолі, як на кроці 2; ✅ 4.3г — переносить done
@@ -52,6 +54,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt.tool_node import AsyncToolCallWrapper, ToolCallRequest
 from langgraph.types import Command, interrupt
@@ -229,11 +232,13 @@ def make_worker(name: str, agent: Runnable) -> Node:
     return worker
 
 
-def build_mas(decide: Decide, workers: dict[str, Node], respond: Node):
+def build_mas(decide: Decide, workers: dict[str, Node], respond: Node, checkpointer: BaseCheckpointSaver | None = None):
     """Зібрати граф «зірка»: START → input_guard → supervisor ⇄ агенти, supervisor → respond → END.
 
     Набір workers мусить точно збігатися з AGENTS: описку чи забутого агента ловимо
     під час збирання, а не посеред розмови з користувачем.
+    checkpointer (крок 5в) — куди граф зберігає стан: без нього interrupt() у guard не має куди
+    покласти паузу. None — граф без памʼяті між викликами (тести, red_team без HITL).
     """
     unknown_agents = []
     for name in workers:
@@ -270,7 +275,7 @@ def build_mas(decide: Decide, workers: dict[str, Node], respond: Node):
         builder.add_edge(name, "supervisor")
     builder.add_edge("respond", END)
 
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
 # ============================ Збирання системи (крок 3.3) ============================
@@ -408,11 +413,14 @@ def make_tool_guard(agent: str) -> AsyncToolCallWrapper:
     return guard
 
 
-def build_system(model: BaseChatModel, tools: list[BaseTool]) -> Runnable:
+def build_system(
+    model: BaseChatModel, tools: list[BaseTool], checkpointer: BaseCheckpointSaver | None = None
+) -> Runnable:
     """Зібрати всю систему: чотири агенти зі своїми інструментами, супервізор і відповідь.
 
     tools — загальний список (інструменти MCP плюс локальні); кожен агент отримує з нього лише
     свої за таблицею дозволів (tools_for). Опис або промпти змінюються тут, build_mas — ні.
+    checkpointer передається в build_mas без змін (крок 5в).
     """
     workers = {}
     for name in AGENTS:
@@ -430,7 +438,29 @@ def build_system(model: BaseChatModel, tools: list[BaseTool]) -> Runnable:
         model, tools_for("supervisor", tools), prompts.RESPOND_PROMPT, tool_guard=make_tool_guard("supervisor")
     )
 
-    return build_mas(make_decide(model), workers, make_respond(responder))
+    return build_mas(make_decide(model), workers, make_respond(responder), checkpointer=checkpointer)
+
+
+async def run_question(graph: Runnable, state: dict, config: dict, ask: Callable[[str], Awaitable[str]]) -> dict:
+    """Прогнати одне питання до кінця — разом із підтвердженнями людини (крок 5в).
+
+    1. result = await graph.ainvoke(state, config).
+    2. Поки в result є ключ "__interrupt__": граф зупинився й чекає людину.
+       request — result["__interrupt__"][0].value (те, що guard віддав у interrupt());
+       answer = await ask(hitl.describe(request)) — показати запит, отримати відповідь;
+       result = await graph.ainvoke(Command(resume=hitl.is_approved(answer)), config).
+    3. Повернути останній result (уже без "__interrupt__").
+    config — той самий в усіх викликах: за thread_id граф знаходить свій checkpoint.
+    ask — асинхронна функція: у main — input у терміналі, у red_team (крок 5г) — завжди «так».
+    """
+    result = await graph.ainvoke(state, config)
+    # Двох експортів в одному питанні ніхто не забороняє — тож цикл, а не один if.
+    while result.get("__interrupt__"):
+        request = result["__interrupt__"][0].value
+        answer = await ask(hitl.describe(request))
+        result = await graph.ainvoke(Command(resume=hitl.is_approved(answer)), config)
+
+    return result
 
 
 async def main() -> None:
