@@ -514,3 +514,24 @@ class TestCheckKpiResultAggregates:
         rows = changed(REVENUE_BY_REGION, 0, None)
         error = guardrails.check_kpi_result(kpi_reply(rows=rows))
         assert "порожн" in error.lower()
+
+
+class TestCompletedCall:
+    """Крок 7а. completed_call(tool, content) -> dict | None — запис для done, спільний для обох фреймворків."""
+
+    def test_success_with_period(self):
+        content = '{"status": "ok", "data": {"period": "2026-Q1", "total": 1}}'
+        assert guardrails.completed_call("calculate_kpis", content) == {"tool": "calculate_kpis", "period": "2026-Q1"}
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "не JSON",
+            '["55,4 млн"]',
+            '{"status": "error", "error": "Немає даних"}',
+            '{"status": "ok", "data": {"total": 1}}',
+            '{"status": "ok", "data": null}',
+        ],
+    )
+    def test_nothing_to_record(self, content):
+        assert guardrails.completed_call("calculate_kpis", content) is None

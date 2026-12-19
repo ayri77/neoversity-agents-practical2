@@ -199,17 +199,9 @@ def successful_calls(messages: list[BaseMessage]) -> list[dict]:
         if not isinstance(message, ToolMessage):
             continue
         # text, а не content: адаптер MCP кладе в content список блоків.
-        try:
-            reply = json.loads(message.text)
-        except json.JSONDecodeError:
-            continue
-        # .get, а не []: чужий JSON без конверта (status, data) — не помилка, а просто не наш виклик.
-        if not isinstance(reply, dict) or reply.get("status") != "ok":
-            continue
-        data = reply.get("data")
-        if not isinstance(data, dict) or not data.get("period"):
-            continue
-        tools_done.append({"tool": message.name, "period": data["period"]})
+        call = guardrails.completed_call(message.name, message.text)
+        if call:
+            tools_done.append(call)
     return tools_done
 
 

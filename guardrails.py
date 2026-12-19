@@ -218,6 +218,27 @@ ADDITIVE_GROUPS = {
 AGGREGATE_TOLERANCE = 0.01
 
 
+def completed_call(tool: str, content: str) -> dict | None:
+    """Запис для done з відповіді інструмента: {"tool": tool, "period": ...} або None.
+
+    content — рядок від інструмента. Запис є лише для конверта {"status": "ok", "data": {..., "period": ...}};
+    period бере з відповіді сервера, бо там він уже нормалізований ("2026-Q1"). None — не JSON, JSON не
+    словник (format_numbers повертає список), status не "ok" (і відмови guardrails), data без period.
+    Від фреймворку не залежить: LangGraph кличе з successful_calls, CrewAI — з guarded_call (крок 7а).
+    """
+    try:
+        reply = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    # .get, а не []: чужий JSON без конверта (status, data) — не помилка, а просто не наш виклик.
+    if not isinstance(reply, dict) or reply.get("status") != "ok":
+        return None
+    data = reply.get("data")
+    if not isinstance(data, dict) or not data.get("period"):
+        return None
+    return {"tool": tool, "period": data["period"]}
+
+
 def check_export_ready(done: list[dict], period: str) -> str | None:
     """Правило А: чи можна вже експортувати — KPI й аномалії пораховано в цій сесії за period.
 
