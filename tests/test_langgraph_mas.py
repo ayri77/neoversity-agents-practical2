@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
@@ -211,9 +212,13 @@ def fake_agents(monkeypatch):
 
 
 @pytest.fixture
-def mas_console(monkeypatch, fake_agents):
-    """Консоль без мережі: .env не читаємо, модель і сервер MCP — заглушки, input — за сценарієм."""
+def mas_console(monkeypatch, fake_agents, tmp_path):
+    """Консоль без мережі: .env не читаємо, модель і сервер MCP — заглушки, input — за сценарієм.
+
+    Checkpoint-и (крок 5в) — у тимчасовій теці: тести не лишають файлів у runs/.
+    """
     monkeypatch.setattr(langgraph_mas, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(langgraph_mas, "CHECKPOINTS_PATH", tmp_path / "runs" / "checkpoints.sqlite")
     monkeypatch.setattr(langgraph_mas, "ChatOpenAI", lambda **kwargs: analyst_then_finish())
     monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
 
@@ -1240,7 +1245,7 @@ class FakeGraph:
     def __init__(self):
         self.inputs: list[dict] = []
 
-    async def ainvoke(self, state: dict) -> dict:
+    async def ainvoke(self, state: dict, config: dict | None = None) -> dict:
         self.inputs.append(state)
         done = [*state.get("done", []), {"tool": "calculate_kpis", "period": f"2026-Q{len(self.inputs)}"}]
         return {"messages": [*state["messages"], AIMessage("відповідь")], "done": done}
@@ -1252,7 +1257,7 @@ class TestMainCarriesDone:
 
     async def test_done_goes_from_question_to_question(self, mas_console, monkeypatch):
         graph = FakeGraph()
-        monkeypatch.setattr(langgraph_mas, "build_system", lambda model, tools: graph)
+        monkeypatch.setattr(langgraph_mas, "build_system", lambda model, tools, checkpointer=None: graph)
         mas_console("Виручка Q1?", "Експортуй Q1", "exit")
         await langgraph_mas.main()
         assert graph.inputs[0]["done"] == []
@@ -1478,3 +1483,95 @@ class TestCheckpointer:
         assert log == [("report_reviewer", approved), ("respond", None)]
         assert result["messages"][-1].content == "Фінальна відповідь"
         assert "__interrupt__" not in result
+
+
+class ConsoleGraph:
+    """Граф-заглушка для main (крок 5в): запамʼятовує виклики з config і за потреби зупиняється.
+
+    pauses — скільки разів поспіль зупинитися на interrupt із EXPORT_REQUEST, перш ніж відповісти.
+    """
+
+    def __init__(self, pauses: int = 0):
+        self.pauses = pauses
+        self.calls: list[tuple] = []
+
+    async def ainvoke(self, value, config=None):
+        self.calls.append((value, config))
+        if self.pauses:
+            self.pauses -= 1
+            return paused()
+        messages = value["messages"] if isinstance(value, dict) else self.calls[0][0]["messages"]
+        return {"messages": [*messages, AIMessage("відповідь")], "done": []}
+
+
+@pytest.fixture
+def console_graph(mas_console, monkeypatch):
+    """main із графом-заглушкою; запамʼятовує checkpointer, з яким main зібрав систему."""
+    built: dict = {}
+
+    def install(graph: ConsoleGraph) -> dict:
+        def fake_build_system(model, tools, checkpointer=None):
+            built["checkpointer"] = checkpointer
+            return graph
+
+        monkeypatch.setattr(langgraph_mas, "build_system", fake_build_system)
+        return built
+
+    return install
+
+
+class TestAskInTerminal:
+    """Крок 5в. ask_in_terminal(text) -> str: print(text), потім відповідь з input без пробілів довкола."""
+
+    async def test_prints_request_and_reads_answer(self, monkeypatch, capsys):
+        monkeypatch.setattr("builtins.input", lambda prompt="": "  Так  ")
+        answer = await langgraph_mas.ask_in_terminal("Експортувати? (так/ні)")
+        assert answer == "Так"
+        assert "Експортувати? (так/ні)" in capsys.readouterr().out
+
+
+class TestMainWithCheckpointer:
+    """Крок 5в. main відкриває AsyncSqliteSaver на CHECKPOINTS_PATH (теку створює), збирає систему з
+    checkpointer=saver; кожне питання — свій config {"configurable": {"thread_id": новий uuid4}} і
+    run_question(graph, state, config, ask_in_terminal)."""
+
+    async def test_system_gets_sqlite_saver(self, mas_console, console_graph):
+        built = console_graph(ConsoleGraph())
+        mas_console("Виручка Q1?", "exit")
+        await langgraph_mas.main()
+        assert isinstance(built["checkpointer"], AsyncSqliteSaver)
+        assert langgraph_mas.CHECKPOINTS_PATH.exists()
+
+    async def test_each_question_gets_its_own_thread(self, mas_console, console_graph):
+        graph = ConsoleGraph()
+        console_graph(graph)
+        mas_console("Виручка Q1?", "Виручка Q2?", "exit")
+        await langgraph_mas.main()
+        threads = [config["configurable"]["thread_id"] for _, config in graph.calls]
+        assert len(threads) == 2
+        assert threads[0] and threads[1] and threads[0] != threads[1]
+
+    async def test_export_pause_is_asked_in_terminal(self, mas_console, console_graph, capsys):
+        graph = ConsoleGraph(pauses=1)
+        console_graph(graph)
+        mas_console("Експортуй Q1", "так", "exit")
+        await langgraph_mas.main()
+        resume, config = graph.calls[1]
+        assert resume.resume is True
+        assert config == graph.calls[0][1]
+        out = capsys.readouterr().out
+        assert hitl.describe(EXPORT_REQUEST) in out
+        assert out.rstrip().endswith("відповідь")
+
+    async def test_rejection_in_terminal(self, mas_console, console_graph):
+        graph = ConsoleGraph(pauses=1)
+        console_graph(graph)
+        mas_console("Експортуй Q1", "ні", "exit")
+        await langgraph_mas.main()
+        assert graph.calls[1][0].resume is False
+
+    async def test_real_system_answers_with_checkpointer(self, mas_console, fake_agents, capsys):
+        # Справжній build_system (агенти — заглушки) і справжній AsyncSqliteSaver у тимчасовій теці.
+        mas_console("Яка виручка?", "exit")
+        await langgraph_mas.main()
+        assert "sales_analyst" in capsys.readouterr().out

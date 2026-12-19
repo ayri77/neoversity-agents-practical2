@@ -5,7 +5,7 @@
     describe(request) -> str             ✅ 5а  текст запиту на підтвердження для терміналу
     is_approved(answer) -> bool          ✅ 5а  чи відповідь людини — згода
     зупинка в make_tool_guard            ✅ 5б  interrupt() після правил, відмова — конверт помилки
-    checkpointer і цикл підтвердження    ⏳ 5в  AsyncSqliteSaver, thread_id на питання, resume у main
+    checkpointer і цикл підтвердження    ✅ 5в  AsyncSqliteSaver, thread_id на питання, resume у main
 
 Людину питають лише про експорт, який код уже дозволив (allowlist, аргументи, правило А): про відмову
 коду питати нема чого. Модель тут нічого не вирішує — і запит, і відповідь розбирає код.

@@ -22,6 +22,8 @@ decide, workers і respond передаються в build_mas ззовні: у 
     build_mas(decide, workers, respond)         ✅ 3.2   зʼєднує вузли ребрами
     make_decide(model)                          ✅ 3.3б  мозок супервізора (модель → Route)
     make_respond(agent)                         ✅ 3.3б  фінальна відповідь користувачу; 4.2г — redact_pii
+    ask_in_terminal(text) -> str                ✅ 5в   показати запит людині й прочитати відповідь
+    main()                                      ✅ 5в   AsyncSqliteSaver, thread_id на питання, run_question
     run_question(graph, state, config, ask)     ✅ 5в   питання до кінця, з підтвердженнями людини
     build_mas(..., checkpointer)                ✅ 5в   граф зберігає стан і переживає паузу interrupt
     make_tool_guard(agent)                      ✅ 4.2в  перехоплювач викликів інструментів агента; ✅ 4.3б — доменні правила; ✅ 5б — HITL на експорт
@@ -44,8 +46,10 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from collections.abc import Awaitable, Callable
 from functools import partial
+from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
@@ -55,6 +59,7 @@ from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt.tool_node import AsyncToolCallWrapper, ToolCallRequest
 from langgraph.types import Command, interrupt
@@ -441,6 +446,21 @@ def build_system(
     return build_mas(make_decide(model), workers, make_respond(responder), checkpointer=checkpointer)
 
 
+# Checkpoint-и діалогу (крок 5в): тут граф зберігає паузу interrupt, поки людина вирішує.
+# runs/ не комітимо (.gitignore). Тести підміняють шлях на тимчасову теку.
+CHECKPOINTS_PATH = Path(__file__).resolve().parent / "runs" / "mas_checkpoints.sqlite"
+
+
+async def ask_in_terminal(text: str) -> str:
+    """Показати людині запит (print(text)) і прочитати відповідь з терміналу.
+
+    Читає як і решта main: await asyncio.to_thread(input, "> "); повертає відповідь без пробілів довкола.
+    """
+    print(text)
+    answer = await asyncio.to_thread(input, "> ")
+    return answer.strip()
+
+
 async def run_question(graph: Runnable, state: dict, config: dict, ask: Callable[[str], Awaitable[str]]) -> dict:
     """Прогнати одне питання до кінця — разом із підтвердженнями людини (крок 5в).
 
@@ -472,33 +492,41 @@ async def main() -> None:
         sys.exit("Не задано OPENAI_MODEL у .env (див. .env.example)")
 
     model = ChatOpenAI(model=model_name, temperature=0)
-    graph = build_system(model, await get_sales_tools() + LOCAL_TOOLS)
 
-    mode = prompts.DEFAULT_DETAIL
-    # Версій промптів MAS ще немає: зʼявляться з першою заморозкою після живого прогону, як v1–v4.
-    print(greeting("MAS, без версії", mode))
+    CHECKPOINTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    # Увесь діалог — усередині async with: на виході з блоку з'єднання з базою checkpoint-ів закривається.
+    async with AsyncSqliteSaver.from_conn_string(str(CHECKPOINTS_PATH)) as saver:
+        graph = build_system(model, await get_sales_tools() + LOCAL_TOOLS, checkpointer=saver)
 
-    history: list[BaseMessage] = []
-    done: list[dict] = []
-    while True:
-        question = (await asyncio.to_thread(input, "> ")).strip()
-        if question.startswith("/"):
-            mode, message = handle_command(question, mode)
-            print(message)
-            continue
-        if question in ("", "exit"):
-            break
-        history.append(HumanMessage(question))
-        # task, hops і agent не передаємо: кожне питання починає з чистого лічильника передач.
-        # done — передаємо: перевірки за період чинні всю сесію (крок 4.3г).
-        result = await graph.ainvoke({"messages": history, "detail": mode, "done": done})
-        # Хто працював над цим питанням: підписані репліки агентів після питання.
-        for message in result["messages"][len(history) :]:
-            if message.name in AGENTS:
-                print(f"  · {message.name}")
-        history = result["messages"]
-        done = result.get("done", [])
-        print(history[-1].content)
+        mode = prompts.DEFAULT_DETAIL
+        # Версій промптів MAS ще немає: зʼявляться з першою заморозкою після живого прогону, як v1–v4.
+        print(greeting("MAS, без версії", mode))
+
+        history: list[BaseMessage] = []
+        done: list[dict] = []
+        while True:
+            question = (await asyncio.to_thread(input, "> ")).strip()
+            if question.startswith("/"):
+                mode, message = handle_command(question, mode)
+                print(message)
+                continue
+            if question in ("", "exit"):
+                break
+            history.append(HumanMessage(question))
+            # task, hops і agent не передаємо: кожне питання починає з чистого лічильника передач.
+            # done — передаємо: перевірки за період чинні всю сесію (крок 4.3г).
+            state = {"messages": history, "detail": mode, "done": done}
+            # Свій thread_id на кожне питання (крок 5в, варіант Б): checkpoint тримає лише паузу
+            # підтвердження, історію й done і далі носить main.
+            config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+            result = await run_question(graph, state, config, ask_in_terminal)
+            # Хто працював над цим питанням: підписані репліки агентів після питання.
+            for message in result["messages"][len(history) :]:
+                if message.name in AGENTS:
+                    print(f"  · {message.name}")
+            history = result["messages"]
+            done = result.get("done", [])
+            print(history[-1].content)
 
 
 if __name__ == "__main__":
