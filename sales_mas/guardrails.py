@@ -20,8 +20,7 @@ import json
 import re
 from typing import Literal
 
-import permissions
-import validation
+from sales_mas import permissions, validation
 
 # Довше за це питання користувача не буває: довгий вхід — типовий спосіб сховати інструкцію
 # серед «даних». Межу перевіряємо першою, до шаблонів.

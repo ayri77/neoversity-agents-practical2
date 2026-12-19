@@ -31,18 +31,11 @@ from langgraph.graph import END
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
-import config
-import envelope
-import guardrails
-import hitl
-import langgraph_agent
 import langgraph_mas
 import mcp_server
-import permissions
-import prompts
-import validation
-from guardrails import REDACTED
 from langgraph_mas import Route
+from sales_mas import config, envelope, guardrails, hitl, langgraph_agent, permissions, prompts, validation
+from sales_mas.guardrails import REDACTED
 
 # ================================ Помічники ================================
 

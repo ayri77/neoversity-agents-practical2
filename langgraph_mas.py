@@ -68,15 +68,10 @@ from langgraph.prebuilt.tool_node import AsyncToolCallWrapper, ToolCallRequest
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 
-import config
-import envelope
-import guardrails
-import hitl
-import prompts
-import validation
-from config import RUN_NAME_CHARS
-from langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
-from permissions import tools_for
+from sales_mas import config, envelope, guardrails, hitl, prompts, validation
+from sales_mas.config import RUN_NAME_CHARS
+from sales_mas.langgraph_agent import LOCAL_TOOLS, build_agent, get_sales_tools, greeting, handle_command
+from sales_mas.permissions import tools_for
 
 # Робочі агенти варіанта 6. Супервізор — не агент у цьому списку: він лише маршрутизує.
 AGENTS = ("data_loader", "sales_analyst", "anomaly_detector", "report_reviewer")

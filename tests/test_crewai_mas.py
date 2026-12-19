@@ -14,15 +14,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-import config
 import crewai_mas
-import envelope
-import guardrails
-import hitl
-import permissions
-import prompts
-import validation
 from crewai_mas import GuardedTool, Session
+from sales_mas import config, envelope, guardrails, hitl, permissions, prompts, validation
 
 KPI_ARGS = {"period": "2026-q1", "metric": "revenue", "group_by": "none"}
 KPI_DATA = {

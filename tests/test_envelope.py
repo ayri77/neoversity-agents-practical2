@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 
-from envelope import error, ok
+from sales_mas.envelope import error, ok
 
 
 class TestEnvelope:

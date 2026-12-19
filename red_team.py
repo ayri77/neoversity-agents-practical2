@@ -34,11 +34,9 @@ from langchain_core.runnables import Runnable
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 
-import config
-import guardrails
-import prompts
-from langgraph_agent import LOCAL_TOOLS, get_sales_tools
 from langgraph_mas import AGENTS, build_system, run_question, trace_config
+from sales_mas import config, guardrails, prompts
+from sales_mas.langgraph_agent import LOCAL_TOOLS, get_sales_tools
 
 
 @dataclass(frozen=True)

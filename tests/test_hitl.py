@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-import hitl
+from sales_mas import hitl
 
 ARGS = {"report_name": "sales_2026-q1", "format": "csv", "period": "2026-Q1"}
 CHECKED_Q1 = [

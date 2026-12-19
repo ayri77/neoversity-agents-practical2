@@ -20,9 +20,9 @@ from mcp.types import ToolAnnotations
 
 # db_path і export_dir — у config: їх читає й клієнт (hitl, red_team), а імпорт цього модуля
 # вмикає логування FastMCP на весь процес.
-from config import db_path, export_dir
-from envelope import error, ok
-from validation import (
+from sales_mas.config import db_path, export_dir
+from sales_mas.envelope import error, ok
+from sales_mas.validation import (
     ANOMALY_METRICS,
     EXPORT_FORMATS,
     GROUP_BY_NAMES,

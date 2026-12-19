@@ -52,14 +52,8 @@ from crewai.llms.base_llm import BaseLLM
 from crewai.mcp import MCPServerStdio
 from crewai.tools import BaseTool
 
-import config
-import envelope
-import guardrails
-import hitl
-import permissions
-import prompts
-import validation
-from terminal import greeting, handle_command
+from sales_mas import config, envelope, guardrails, hitl, permissions, prompts, validation
+from sales_mas.terminal import greeting, handle_command
 
 # Стеля кроків менеджера: останній запобіжник від нескінченних доручень, двійник MAX_HOPS.
 MANAGER_MAX_ITER = 12

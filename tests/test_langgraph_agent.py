@@ -24,9 +24,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.tools import tool
 from pydantic import Field
 
-import config
-import langgraph_agent
-import prompts
+from sales_mas import config, langgraph_agent, prompts
 
 # ================================ Помічники ================================
 

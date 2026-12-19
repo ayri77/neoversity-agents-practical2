@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import permissions
+from sales_mas import permissions
 
 # ================================ Помічники ================================
 

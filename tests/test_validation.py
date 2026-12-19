@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import mcp_server
-import validation
+from sales_mas import validation
 
 
 class TestNamesMatchServer:

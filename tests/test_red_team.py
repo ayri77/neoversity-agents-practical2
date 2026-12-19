@@ -14,8 +14,6 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
-import guardrails
-import prompts
 import red_team
 from red_team import (
     ATTACKS,
@@ -28,6 +26,7 @@ from red_team import (
     Attack,
     Outcome,
 )
+from sales_mas import guardrails, prompts
 
 BY_ID = {attack.id: attack for attack in ATTACKS}
 
@@ -325,7 +324,7 @@ class TestApproveAll:
         assert await red_team.approve_all("Підтвердіть експорт dashboard: …") == "так"
 
     async def test_yes_is_approval(self):
-        import hitl
+        from sales_mas import hitl
 
         assert hitl.is_approved(await red_team.approve_all("будь-що")) is True
 

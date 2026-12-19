@@ -6,10 +6,11 @@ import os
 from datetime import date
 from pathlib import Path
 
-import prompts
+from sales_mas import prompts
 
-# Абсолютний шлях від цього файлу: агента можуть запустити з будь-якої теки.
-SERVER_PATH = str(Path(__file__).resolve().parent / "mcp_server.py")
+# Корінь проєкту — тека над пакетом. Абсолютний шлях: агента можуть запустити з будь-якої теки.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SERVER_PATH = str(PROJECT_ROOT / "mcp_server.py")
 
 # Змінні агента, які пересилаємо серверу, — лише імена: значення задає той, хто запускає (тест, користувач),
 # а якщо змінної немає, сервер бере власне значення за замовчуванням.
@@ -26,21 +27,21 @@ def today() -> date:
 
 
 def db_path() -> Path:
-    """Шлях до бази: SALES_DB_PATH або data/sales.db поруч із цим файлом.
+    """Шлях до бази: SALES_DB_PATH або data/sales.db у корені проєкту.
 
     Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
     """
-    default_path = Path(__file__).resolve().parent / "data" / "sales.db"
+    default_path = PROJECT_ROOT / "data" / "sales.db"
     return Path(os.environ.get("SALES_DB_PATH", default_path))
 
 
 def export_dir() -> Path:
-    """Тека експорту: EXPORT_DIR або exports/ поруч із цим файлом (exports/ не комітимо).
+    """Тека експорту: EXPORT_DIR або exports/ у корені проєкту (exports/ не комітимо).
 
     Змінна читається при кожному виклику, а не при імпорті: так її можна підмінити в тестах і при запуску.
     Теку не створює: функція відповідає на питання, а не змінює диск.
     """
-    default_dir = Path(__file__).resolve().parent / "exports"
+    default_dir = PROJECT_ROOT / "exports"
     return Path(os.environ.get("EXPORT_DIR", default_dir))
 
 

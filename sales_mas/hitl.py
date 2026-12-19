@@ -13,9 +13,7 @@
 
 from __future__ import annotations
 
-import config
-import guardrails
-import validation
+from sales_mas import config, guardrails, validation
 
 # Слова згоди — у нижньому регістрі; будь-що інше, зокрема порожній рядок, — відмова.
 APPROVE_WORDS = ("так", "т", "yes", "y")

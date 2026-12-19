@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-import local_tools
+from sales_mas import local_tools
 
 # ================================ Помічники ================================
 

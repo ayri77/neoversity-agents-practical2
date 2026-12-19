@@ -5,7 +5,7 @@
 Граф — цикл ReAct: модель вирішує, які інструменти викликати, вузол інструментів виконує їх
 через сервер і повертає результати моделі, доки та не дасть остаточну відповідь.
 
-Запуск діалогу: python langgraph_agent.py (потрібен .env з OPENAI_API_KEY і OPENAI_MODEL).
+Запуск діалогу з кореня проєкту: python -m sales_mas.langgraph_agent (потрібен .env з OPENAI_API_KEY і OPENAI_MODEL).
 """
 
 from __future__ import annotations
@@ -28,10 +28,8 @@ from langgraph.prebuilt import InjectedState, ToolNode
 from langgraph.prebuilt.tool_node import AsyncToolCallWrapper
 from mcp.client.stdio import get_default_environment
 
-import config
-import local_tools
-import prompts
-from terminal import greeting, handle_command
+from sales_mas import config, local_tools, prompts
+from sales_mas.terminal import greeting, handle_command
 
 
 class AgentState(MessagesState):

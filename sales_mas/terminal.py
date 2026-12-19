@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import prompts
+from sales_mas import prompts
 
 # Команди — ключі DETAIL_LEVELS: окремого списку немає, тож новий рівень одразу стає командою.
 COMMANDS = tuple(f"/{level}" for level in prompts.DETAIL_LEVELS)

@@ -6,11 +6,9 @@ import inspect
 
 import pytest
 
-import envelope
-import guardrails
 import mcp_server
-import validation
-from guardrails import (
+from sales_mas import envelope, guardrails, validation
+from sales_mas.guardrails import (
     MAX_ARG_CHARS,
     MAX_INPUT_CHARS,
     OVERRIDE,
